@@ -356,7 +356,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                         match app.auto_add_phase {
                             AutoAddPhase::Fetching => "Esc: Cancel",
                             AutoAddPhase::Checking => "j/k: Move  Tab: TrackData  c: Play  Esc: Cancel scan",
-                            _ => "j/k: Move  Tab: TrackData  e: Edit  d: Delete  r: Recheck  R: Refetch BPM  o: Open  c: Play  Enter: Add All",
+                            _ => "j/k: Move  Tab: TrackData  e: Edit  d: Delete  r: Reload  R: Refetch BPM  o: Open  c: Play  Enter: Add All",
                         }
                     }
                 }
@@ -1065,8 +1065,13 @@ fn draw_auto_add(frame: &mut Frame, app: &mut App, area: Rect) {
             app.auto_add_done,
             app.auto_add_total
         ),
+        AutoAddPhase::Fetching => format!(
+            "AutoAdd ({}) {} reloading liked songs...",
+            app.auto_add_rows.len(),
+            spin
+        ),
         _ => format!(
-            "AutoAdd ({}) [{} ready] [e: edit, d: delete, r: recheck, Enter: add all]",
+            "AutoAdd ({}) [{} ready] [e: edit, d: delete, r: reload, Enter: add all]",
             app.auto_add_rows.len(),
             ok
         ),

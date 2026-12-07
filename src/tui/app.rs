@@ -192,6 +192,8 @@ pub struct App {
     // AutoAdd状態
     pub auto_add_rows: Vec<AutoAddRow>,
     pub auto_add_phase: AutoAddPhase,
+    /// true なら「最新曲より新しいものだけ」で切らず、お気に入りを全件候補にする（r で取り直したとき）
+    pub auto_add_all: bool,
     pub auto_add_next_id: u64,
     pub auto_add_rx: Option<mpsc::Receiver<AutoAddMsg>>,
     /// ワーカーへの中断指示。go_to/go_backと Esc で立てる
@@ -565,6 +567,7 @@ impl App {
             editing_bpm_artist: false,
             auto_add_rows: Vec::new(),
             auto_add_phase: AutoAddPhase::Idle,
+            auto_add_all: false,
             auto_add_next_id: 0,
             auto_add_rx: None,
             auto_add_cancel: Arc::new(AtomicBool::new(false)),
@@ -1180,6 +1183,7 @@ impl App {
             Screen::InputAutoAdd => {
                 // 画面に入るたびに取り直す。前回のワーカーは go_to 側で中断済み
                 self.auto_add_rows.clear();
+                self.auto_add_all = false;
                 self.auto_add_editing = None;
                 self.auto_add_done = 0;
                 self.auto_add_total = 0;

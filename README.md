@@ -168,7 +168,7 @@ Artist → Track を補完から選んで答える。`p` でパス。
 
 | 画面 | キー |
 | --- | --- |
-| AutoAdd | `e` 編集（編集中 `Tab` で Track ⇄ Artist）、`d` 候補から外す、`r` 再チェック、`R` BPM 再取得、`o` Genius を開く、`Tab` 下の TrackData 枠へ（`j`/`k` で項目、`h`/`l` で候補・BPM・Release を選択）、`Enter` 一括追加、`Esc` 取得中なら中断 |
+| AutoAdd | `e` 編集（編集中 `Tab` で Track ⇄ Artist）、`d` 候補から外す、`r` お気に入りを全件出し直す（`d` で外した曲も戻る）、`R` BPM 再取得、`o` Genius を開く、`Tab` 下の TrackData 枠へ（`j`/`k` で項目、`h`/`l` で候補・BPM・Release を選択）、`Enter` 一括追加、`Esc` 取得中なら中断 |
 | TrackData 入力 | `a` 次の BPM 候補、`r` BPM 再取得、`R` 別のアーティスト名で再取得、`d` フィールドを空にする |
 | Log | `e` アルバム名を編集、`d` 曲を削除、`r` 削除を取り消す、`l` 作家へ |
 | CreditData | `l` 作家へ |

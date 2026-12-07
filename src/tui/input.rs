@@ -303,10 +303,10 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
             }
         }
 
-        // ViewLog: リワインド（削除を元に戻す）/ AutoAdd: 再チェック / TrackData: BPM再取得
+        // ViewLog: リワインド（削除を元に戻す）/ AutoAdd: お気に入りを取り直す / TrackData: BPM再取得
         KeyCode::Char('r') => {
             if matches!(app.screen, Screen::InputAutoAdd) {
-                handle_auto_add_recheck(app);
+                handle_auto_add_reload(app);
             } else if matches!(app.screen, Screen::InputTrackData)
                 && !app.form_fields.is_empty()
                 && !app.current_track.is_empty()
@@ -2722,7 +2722,12 @@ pub fn process_auto_add_msg(app: &mut App, msg: AutoAddMsg) {
     match msg {
         AutoAddMsg::Liked(Ok(liked)) => build_auto_add_rows(app, liked),
         AutoAddMsg::Liked(Err(e)) => {
-            app.auto_add_phase = AutoAddPhase::Empty;
+            // r での取り直しに失敗したときは、今の一覧をそのまま残す
+            app.auto_add_phase = if app.auto_add_rows.is_empty() {
+                AutoAddPhase::Empty
+            } else {
+                AutoAddPhase::Ready
+            };
             app.show_error(&e);
         }
         AutoAddMsg::Checked { id, seq, result } => apply_check_result(app, id, seq, result),
@@ -2736,7 +2741,10 @@ pub fn process_auto_add_msg(app: &mut App, msg: AutoAddMsg) {
 
 /// お気に入り一覧から追加候補を切り出す。
 /// design.md通り「credit_dataのlog最新1曲をお気に入りの中で探し、それより新しいものだけ」を候補にする。
+/// r で取り直したとき（auto_add_all）は切らずに全件を出し、今ある行の手直し（曲名・アーティストの編集、BPMの選択）を引き継ぐ
 fn build_auto_add_rows(app: &mut App, liked: Vec<crate::spotify::LikedTrack>) {
+    let mut old = std::mem::take(&mut app.auto_add_rows);
+
     if liked.is_empty() {
         app.auto_add_phase = AutoAddPhase::Empty;
         app.show_message("No liked songs found on Spotify");
@@ -2753,10 +2761,11 @@ fn build_auto_add_rows(app: &mut App, liked: Vec<crate::spotify::LikedTrack>) {
         .or_else(|| liked.iter().position(|l| track_matches(&l.name, track)))
     });
 
-    // 最新曲が見つかればそれより新しいものだけ、見つからなければ全件
+    // 最新曲が見つかればそれより新しいものだけ、見つからなければ全件。
+    // d で外した曲を後から足したいときに、その曲が最新曲より古くなっていると二度と出てこないので、r では切らない
     let candidates: Vec<_> = match cut {
-        Some(idx) => liked[..idx].to_vec(),
-        None => liked.clone(),
+        Some(idx) if !app.auto_add_all => liked[..idx].to_vec(),
+        _ => liked.clone(),
     };
 
     if candidates.is_empty() {
@@ -2765,7 +2774,6 @@ fn build_auto_add_rows(app: &mut App, liked: Vec<crate::spotify::LikedTrack>) {
         return;
     }
 
-    app.auto_add_rows.clear();
     for l in candidates {
         let artist = l.artists.first().cloned().unwrap_or_default();
         let id = app.auto_add_next_id;
@@ -2774,6 +2782,23 @@ fn build_auto_add_rows(app: &mut App, liked: Vec<crate::spotify::LikedTrack>) {
         // 「最新1曲で切る」判定は、後から古い曲を手動で足すと最新曲がその古い曲になり
         // 追加済みの曲が候補に戻る弱点を持つ。ここで重複を印して安全弁にする。
         let dup = app.db.credit_exists(&artist, &l.name).unwrap_or(false);
+
+        // 取り直す前からあった行は手直しごと残し、Genius だけ判定し直す
+        let kept = l
+            .url
+            .as_ref()
+            .filter(|_| !dup)
+            .and_then(|url| {
+                old.iter().position(|o| {
+                    o.status != AutoAddStatus::Duplicate && o.spotify_url.as_ref() == Some(url)
+                })
+            })
+            .map(|i| old.swap_remove(i));
+        if let Some(mut row) = kept {
+            reset_auto_add_check(&mut row);
+            app.auto_add_rows.push(row);
+            continue;
+        }
 
         app.auto_add_rows.push(AutoAddRow {
             id,
@@ -2816,6 +2841,9 @@ fn build_auto_add_rows(app: &mut App, liked: Vec<crate::spotify::LikedTrack>) {
 
     app.list_index = 0;
     app.list_offset = 0;
+    if app.auto_add_all {
+        app.show_message(&format!("Showing all {} liked songs", app.auto_add_rows.len()));
+    }
     start_pending_checks(app);
     start_pending_bpm(app);
 }
@@ -2937,6 +2965,11 @@ fn apply_check_result(app: &mut App, id: u64, seq: u32, result: crate::scraper::
             } else {
                 None
             };
+            // 一覧を作るときの重複判定はSpotify名なので、表記が違う追加済みの曲（feat. の有無など）は素通りする。
+            // DBに入る名前（Genius名）でも確かめないと、r で全件出したときに二重に入る
+            let dup = resolved
+                .as_ref()
+                .is_some_and(|a| app.db.credit_exists(a, &info.track).unwrap_or(false));
 
             let row = &mut app.auto_add_rows[idx];
 
@@ -2955,6 +2988,7 @@ fn apply_check_result(app: &mut App, id: u64, seq: u32, result: crate::scraper::
             }
 
             row.status = match &resolved {
+                Some(_) if dup => AutoAddStatus::Duplicate,
                 Some(_) => AutoAddStatus::Ok,
                 None => AutoAddStatus::NoArtist,
             };
@@ -3148,27 +3182,38 @@ fn handle_auto_add_delete(app: &mut App) {
     app.show_message(&format!("Removed '{}'", row.track));
 }
 
-/// AutoAdd: 全行を再チェック
-fn handle_auto_add_recheck(app: &mut App) {
-    if app.auto_add_rows.is_empty() {
+/// AutoAdd: お気に入りを取り直し、最新曲で切らずに全件を一覧に出す（d で外した曲も戻る）。
+/// 残っていた行の手直しは build_auto_add_rows で引き継ぎ、Genius は全行判定し直す
+fn handle_auto_add_reload(app: &mut App) {
+    if app.auto_add_phase == AutoAddPhase::Fetching {
         return;
     }
+    app.auto_add_all = true;
+    // 判定中のワーカーを止める。受信口は start_auto_add_fetch で差し替わる。
+    // BPM のワーカーは止めない（届いた結果は行ごと引き継がれ、残りは作り直した後に投げ直す）
+    app.auto_add_cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     for row in app.auto_add_rows.iter_mut() {
-        if row.status == AutoAddStatus::Duplicate {
-            continue;
-        }
-        row.seq += 1;
-        row.status = AutoAddStatus::Pending;
-        row.info = None;
-        row.genius_url = None;
-        row.resolved_artist = None;
-        // 取れているBPMは選択ごと残し、取れなかった行だけ取り直す
-        if matches!(row.bpm_status, AutoAddBpmStatus::NotFound | AutoAddBpmStatus::Error) {
-            row.bpm_status = AutoAddBpmStatus::Pending;
+        if row.status == AutoAddStatus::Checking {
+            row.status = AutoAddStatus::Pending;
         }
     }
-    start_pending_checks(app);
-    start_pending_bpm(app);
+    app.auto_add_done = 0;
+    app.auto_add_total = 0;
+    app.show_message("Reloading liked songs...");
+    app.start_auto_add_fetch();
+}
+
+/// Genius の判定を捨てて判定待ちに戻す。取れているBPMは選択ごと残し、取れなかった行だけ取り直す
+fn reset_auto_add_check(row: &mut AutoAddRow) {
+    row.seq += 1;
+    row.status = AutoAddStatus::Pending;
+    row.info = None;
+    row.genius_url = None;
+    row.resolved_artist = None;
+    if matches!(row.bpm_status, AutoAddBpmStatus::NotFound | AutoAddBpmStatus::Error) {
+        row.bpm_status = AutoAddBpmStatus::Pending;
+    }
 }
 
 /// AutoAdd: 次のBPM候補へ（InputTrackDataの a と同じ）
