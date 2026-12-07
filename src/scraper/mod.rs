@@ -4,10 +4,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use regex::Regex;
 use scraper::{Html, Selector};
+use serde_json::Value;
 
 use crate::models::{BpmTrackInfo, Config, Credit, ScrapedSongInfo};
 
-/// GeniusのURL生成
+/// GeniusのURL生成（ブラウザで開く用・検索結果の照合用）
 pub fn make_url(artist: &str, track: &str) -> String {
     let artist_clean = clean_text(artist);
     let track_clean = clean_text(track);
@@ -47,60 +48,104 @@ fn clean_text(text: &str) -> String {
     result.trim_matches('-').to_string()
 }
 
-/// Genius用のHTTPクライアント。タイムアウトなしだとハングした1本がワーカーを永久に止める
-pub fn genius_client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
-        .timeout(Duration::from_secs(10))
-        .build()?)
+// ========== Genius 公式 API ==========
+//
+// 曲ページ（genius.com/...-lyrics）とサイト内 API（genius.com/api/...）は Cloudflare のチャレンジで
+// ブラウザ以外を 403 で弾くようになったので、公式 API（api.genius.com、要アクセストークン）を使う。
+// 公式 API は URL から曲を引けないので、検索で song ID を見つけてから /songs/{id} を取る。
+
+const GENIUS_API: &str = "https://api.genius.com";
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36";
+
+/// Genius 公式 API のクライアント
+pub struct GeniusApi {
+    client: reqwest::blocking::Client,
+    token: String,
 }
 
-/// 1ページ取得する。ステータスコードとボディを返す。
-fn genius_get(client: &reqwest::blocking::Client, url: &str) -> Result<(reqwest::StatusCode, String)> {
-    let response = client
-        .get(url)
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .header("Referer", "https://genius.com/")
-        .send()
-        .context("Failed to fetch page")?;
-
-    let status = response.status();
-    let html = response.text().context("Failed to read response")?;
-    Ok((status, html))
-}
-
-/// Geniusから曲情報をスクレイピング
-pub fn scrape_genius(url: &str, config: &Config) -> Result<ScrapedSongInfo> {
-    let client = genius_client()?;
-    let (status, html) = genius_get(&client, url)?;
-
-    // 存在しない曲でもGeniusは404と一緒に長いHTMLを返す。
-    // ステータスを見ないと、404ページのタイトルから偽のartist/trackを拾ってしまう。
-    if status == reqwest::StatusCode::NOT_FOUND {
-        anyhow::bail!("Page not found (404): {}", url);
-    }
-    if !status.is_success() {
-        anyhow::bail!("HTTP {} from Genius", status);
+impl GeniusApi {
+    /// トークンは config.toml の [genius] access_token、空なら環境変数 GENIUS_ACCESS_TOKEN
+    pub fn new(config: &Config) -> Result<Self> {
+        let token = match config.genius.access_token.trim() {
+            "" => std::env::var("GENIUS_ACCESS_TOKEN").unwrap_or_default().trim().to_string(),
+            t => t.to_string(),
+        };
+        if token.is_empty() {
+            anyhow::bail!("Genius access_token is not set in config.toml [genius]");
+        }
+        // タイムアウトなしだとハングした1本がワーカーを永久に止める
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(BROWSER_UA)
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self { client, token })
     }
 
-    let mut info = parse_genius_html(&html, config)?;
-    attach_genius_ids(&client, &html, &mut info);
-    Ok(info)
+    /// GET して "response" の中身を返す。429（レート制限）は少し待って1回だけやり直す
+    fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let url = reqwest::Url::parse_with_params(&format!("{}{}", GENIUS_API, path), params)?;
+        let mut retried = false;
+        loop {
+            let response = self
+                .client
+                .get(url.clone())
+                .bearer_auth(&self.token)
+                .send()
+                .context("Failed to reach Genius API")?;
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && !retried {
+                retried = true;
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                anyhow::bail!("Genius API rejected the access_token (401)");
+            }
+            if !status.is_success() {
+                anyhow::bail!("HTTP {} from Genius API", status);
+            }
+            let body = response.text().context("Failed to read Genius API response")?;
+            let mut v: Value = serde_json::from_str(&body).context("Invalid JSON from Genius API")?;
+            return Ok(v["response"].take());
+        }
+    }
+
+    /// 曲を検索して、ヒットした曲（簡易版の song）を返す
+    fn search(&self, query: &str) -> Result<Vec<Value>> {
+        let mut resp = self.get("/search", &[("q", query), ("per_page", "20")])?;
+        Ok(resp["hits"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter(|h| h["type"] == "song")
+            .map(|h| h["result"].take())
+            .collect())
+    }
+
+    /// 曲の詳細（クレジット・アルバム・リリース日を含む）
+    fn song(&self, song_id: u64) -> Result<Value> {
+        let mut resp = self.get(&format!("/songs/{}", song_id), &[("text_format", "plain")])?;
+        let song = resp["song"].take();
+        if song.is_null() {
+            anyhow::bail!("Song {} not found in Genius API", song_id);
+        }
+        Ok(song)
+    }
 }
 
 /// Geniusページ存在確認の結果
 #[derive(Debug)]
 pub enum GeniusCheck {
-    /// 2xxかつパース成功。
-    /// failed_url は、第1候補が404で第2候補以降が当たった場合の「外れたURL」
+    /// 曲が見つかり、情報が取れた。
+    /// failed_url は、名前から組み立てたURLと実際の曲のURLが違った場合の「外れたURL」
     Found {
         url: String,
         info: Box<ScrapedSongInfo>,
         failed_url: Option<String>,
     },
-    /// 全候補が404
+    /// 検索で見つからなかった。tried は名前から組み立てたURL（一覧の表示・ブラウザで開く用）
     NotFound { tried: Vec<String> },
-    /// 通信失敗・タイムアウト・その他ステータス。ページ不存在とは区別する
+    /// 通信失敗・タイムアウト・トークン不備・その他ステータス。曲が無いこととは区別する
     NetworkError(String),
 }
 
@@ -141,6 +186,11 @@ fn strip_trailing_parens(s: &str) -> String {
     re.replace(s, "").trim().to_string()
 }
 
+/// 曲名の芯（feat.・" - ..."・末尾の括弧を落としたもの）
+fn title_core(track: &str) -> String {
+    strip_trailing_parens(&strip_dash_suffix(&strip_feat(track)))
+}
+
 /// アクセント付きラテン文字をASCIIに落とす（"México" → "Mexico"）。
 /// clean_textはASCII以外を素通しするので、そのままではスラッグが合わない
 fn fold_accents(s: &str) -> String {
@@ -165,10 +215,10 @@ fn fold_accents(s: &str) -> String {
         .collect()
 }
 
-/// 試すGenius URLの候補を順に組み立てる。
-/// Spotifyの曲名には `(feat. X)` や `- Japanese Ver.` が付いていてそのままでは404になり、
-/// 括弧入りのアーティスト名もスラッグの作り方が2通りあるため、段階的に削って数本試す。
-/// 重複は除き、最大4本まで。
+/// 曲名・アーティスト名から考えられる Genius の URL を組み立てる。
+/// Spotifyの曲名には `(feat. X)` や `- Japanese Ver.` が付いていてそのままでは合わず、
+/// 括弧入りのアーティスト名もスラッグの作り方が2通りあるため、段階的に削って数本作る。
+/// 検索結果のうち URL がこれと一致するものを最優先で採る。重複は除き、最大5本まで。
 pub fn genius_url_candidates(artist: &str, track: &str) -> Vec<String> {
     let no_feat = strip_feat(track);
     let no_dash = strip_dash_suffix(&no_feat);
@@ -217,324 +267,252 @@ pub fn genius_url_candidates(artist: &str, track: &str) -> Vec<String> {
     urls
 }
 
-/// 候補URLを順に試して、最初に見つかったページの情報を返す
-pub fn check_genius_candidates(
-    artist: &str,
-    track: &str,
-    config: &Config,
-    cancel: &AtomicBool,
-) -> GeniusCheck {
-    let client = match genius_client() {
-        Ok(c) => c,
+/// 曲名どうしの近さ。小さいほど近く、合わなければ None
+fn title_rank(genius_title: &str, track: &str) -> Option<u8> {
+    let (g, t) = (name_key(genius_title), name_key(track));
+    if g.is_empty() || t.is_empty() {
+        return None;
+    }
+    // 記号・大文字小文字・括弧の並び順の違いだけ（"SIGN (Japanese Ver.)" と "SIGN - Japanese Ver."）
+    if g == t || name_parts_key(genius_title) == name_parts_key(track) {
+        return Some(0);
+    }
+    // feat. やバージョン表記の有無だけ（"Touch" と "Touch (Y2K Unit)"）
+    let (gc, tc) = (name_key(&title_core(genius_title)), name_key(&title_core(track)));
+    if !gc.is_empty() && gc == tc {
+        return Some(1);
+    }
+    // 韓国語と英語の併記が片方だけ（"풍선인간 (Aerotherapy)" と "Aerotherapy"）
+    if name_parts_key(genius_title).contains(&t) || name_parts_key(track).contains(&g) {
+        return Some(2);
+    }
+    None
+}
+
+/// 検索結果から曲を選ぶ。
+/// 上位には翻訳・ローマ字表記のページ（"Genius-..." の URL）が並ぶので除き、次の順で選ぶ:
+///   1. URL が名前から組み立てた候補（genius_url_candidates）と一致する（候補の順）
+///   2. アーティスト名が合い、曲名が近い（title_rank の順。同じなら検索順）
+fn pick_song<'a>(hits: &'a [Value], artist: &str, track: &str) -> Option<&'a Value> {
+    let hits: Vec<&Value> = hits
+        .iter()
+        .filter(|h| {
+            let url = h["url"].as_str().unwrap_or("");
+            !url.is_empty() && !url.starts_with("https://genius.com/Genius-")
+        })
+        .collect();
+
+    // Genius の URL は先頭が大文字（"Nmixx-..."）、組み立てた方は全部小文字
+    for candidate in genius_url_candidates(artist, track) {
+        if let Some(h) = hits
+            .iter()
+            .find(|h| h["url"].as_str().is_some_and(|u| u.eq_ignore_ascii_case(&candidate)))
+        {
+            return Some(h);
+        }
+    }
+
+    // 共演曲は先頭のアーティストだけで照合する（"CHAERYEONG & ITZY" → "chaeryeong"）
+    let artist_key = name_key(&primary_artist(artist));
+    if artist_key.is_empty() {
+        return None;
+    }
+    hits.into_iter()
+        .filter(|h| name_key(h["artist_names"].as_str().unwrap_or("")).contains(&artist_key))
+        .filter_map(|h| Some((title_rank(h["title"].as_str()?, track)?, h)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, h)| h)
+}
+
+/// 見つかった曲
+#[derive(Debug, Clone)]
+pub struct SongHit {
+    pub id: u64,
+    pub url: String,
+}
+
+/// アーティスト名・曲名から Genius の曲を探す。
+/// まずそのまま検索し、だめなら主アーティストと曲名の芯（feat.・バージョン表記なし）で検索し直す
+pub fn find_song(api: &GeniusApi, artist: &str, track: &str, cancel: &AtomicBool) -> Result<Option<SongHit>> {
+    let mut queries = vec![format!("{} {}", artist, track)];
+    let simple = format!("{} {}", primary_artist(artist), title_core(track));
+    if !queries.contains(&simple) {
+        queries.push(simple);
+    }
+
+    let mut translations: Vec<u64> = Vec::new();
+    for query in queries {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Cancelled");
+        }
+        let hits = api.search(&query)?;
+        if let Some(hit) = pick_song(&hits, artist, track).and_then(song_hit) {
+            return Ok(Some(hit));
+        }
+        for id in translation_ids(&hits, artist, track) {
+            if !translations.contains(&id) {
+                translations.push(id);
+            }
+        }
+    }
+
+    // "With" のようなありふれた曲名だと、検索結果に翻訳ページだけが出て本家が出ないことがある
+    // （同じクエリでも出たり出なかったりする）。翻訳ページの song には本家への translation_of があるので辿る
+    for id in translations.into_iter().take(2) {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Cancelled");
+        }
+        let originals = translation_originals(&api.song(id)?);
+        if let Some(hit) = pick_song(&originals, artist, track).and_then(song_hit) {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+fn song_hit(h: &Value) -> Option<SongHit> {
+    Some(SongHit { id: h["id"].as_u64()?, url: h["url"].as_str()?.to_string() })
+}
+
+/// 検索結果のうち、この曲の翻訳・ローマ字表記のページ（"izna - SIGN (Romanized)"）の song ID
+fn translation_ids(hits: &[Value], artist: &str, track: &str) -> Vec<u64> {
+    let artist_key = name_key(&primary_artist(artist));
+    if artist_key.is_empty() {
+        return Vec::new();
+    }
+    hits.iter()
+        .filter(|h| h["url"].as_str().is_some_and(|u| u.starts_with("https://genius.com/Genius-")))
+        .filter(|h| {
+            let Some((a, t)) = h["title"].as_str().and_then(|t| t.split_once(" - ")) else {
+                return false;
+            };
+            name_key(a).contains(&artist_key) && title_rank(t, track).is_some()
+        })
+        .filter_map(|h| h["id"].as_u64())
+        .collect()
+}
+
+/// 翻訳ページの song から、翻訳元（本家）の song を取り出す
+fn translation_originals(song: &Value) -> Vec<Value> {
+    song["song_relationships"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["relationship_type"] == "translation_of")
+        .flat_map(|r| r["songs"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+/// アーティスト名・曲名で Genius を検索して曲情報を取る（CreditData の手入力用）
+pub fn fetch_genius(artist: &str, track: &str, config: &Config) -> Result<ScrapedSongInfo> {
+    let api = GeniusApi::new(config)?;
+    let hit = find_song(&api, artist, track, &AtomicBool::new(false))?
+        .ok_or_else(|| anyhow::anyhow!("Not found on Genius: {} - {}", artist, track))?;
+    song_info(&api.song(hit.id)?)
+}
+
+/// AutoAdd 用: 曲を探して情報を取る。見つからないこととエラーを区別して返す
+pub fn check_genius(artist: &str, track: &str, config: &Config, cancel: &AtomicBool) -> GeniusCheck {
+    let api = match GeniusApi::new(config) {
+        Ok(api) => api,
         Err(e) => return GeniusCheck::NetworkError(e.to_string()),
     };
+    let guess = make_url(artist, track);
 
-    let candidates = genius_url_candidates(artist, track);
-    let mut tried: Vec<String> = Vec::new();
-
-    for url in &candidates {
-        if cancel.load(Ordering::Relaxed) {
-            return GeniusCheck::NetworkError("Cancelled".to_string());
-        }
-
-        let (status, html) = match genius_get(&client, url) {
-            Ok(v) => v,
-            Err(e) => return GeniusCheck::NetworkError(format!("{}", e)),
-        };
-
-        if status == reqwest::StatusCode::NOT_FOUND {
-            tried.push(url.clone());
-            continue;
-        }
-
-        // 429はレート制限。Retry-Afterを待って1回だけやり直す
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            std::thread::sleep(Duration::from_secs(5));
-            match genius_get(&client, url) {
-                Ok((s2, h2)) if s2.is_success() => {
-                    return finish_found(&client, url, &h2, config, &tried);
-                }
-                Ok((s2, _)) => {
-                    return GeniusCheck::NetworkError(format!("HTTP {} from Genius", s2));
-                }
-                Err(e) => return GeniusCheck::NetworkError(format!("{}", e)),
-            }
-        }
-
-        // 403などCloudflare由来のものは「存在しない」ではなくネットワーク側の問題として扱う
-        if !status.is_success() {
-            return GeniusCheck::NetworkError(format!("HTTP {} from Genius", status));
-        }
-
-        return finish_found(&client, url, &html, config, &tried);
-    }
-
-    GeniusCheck::NotFound { tried }
-}
-
-/// 2xxが返ったページをパースして GeniusCheck に詰める
-fn finish_found(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    html: &str,
-    config: &Config,
-    tried: &[String],
-) -> GeniusCheck {
-    match parse_genius_html(html, config) {
-        Ok(mut info) => {
-            attach_genius_ids(client, html, &mut info);
-            GeniusCheck::Found {
-                url: url.to_string(),
-                info: Box::new(info),
-                // 第1候補が外れていたら、その外れたURLを残す
-                failed_url: tried.first().cloned(),
-            }
-        }
-        Err(_) => {
-            // 2xxだがパースできない＝実質見つからなかった扱い
-            let mut all = tried.to_vec();
-            all.push(url.to_string());
-            GeniusCheck::NotFound { tried: all }
-        }
-    }
-}
-
-/// HTMLをパースして曲情報を抽出
-fn parse_genius_html(html: &str, config: &Config) -> Result<ScrapedSongInfo> {
-    let document = Html::parse_document(html);
-
-    // アーティスト名
-    let artist_selector = Selector::parse(&format!(
-        "div.SongHeader-desktop__CreditList-sc-{}-16 a.StyledLink-sc-15c685a-0",
-        config.genius.header_key
-    ))
-    .map_err(|e| anyhow::anyhow!("Invalid artist selector: {:?}", e))?;
-
-    let mut artist = document
-        .select(&artist_selector)
-        .next()
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .unwrap_or_default();
-
-    // 曲名
-    let title_selector = Selector::parse(&format!(
-        "h1.SongHeader-desktop__Title-sc-{}-9 span.SongHeader-desktop__HiddenMask-sc-{}-13",
-        config.genius.header_key, config.genius.header_key
-    ))
-    .map_err(|e| anyhow::anyhow!("Invalid title selector: {:?}", e))?;
-
-    let mut track = document
-        .select(&title_selector)
-        .next()
-        .map(|el| el.text().collect::<String>().trim().to_string())
-        .unwrap_or_default();
-
-    // リリース日（設定キーで試み、失敗したら全spanからdateパターンを検索）
-    let date = {
-        let configured = if !config.genius.date_key.is_empty() {
-            // クラス名にdate_keyが含まれるspanを検索
-            let span_sel = Selector::parse("span").ok();
-            span_sel.and_then(|sel| {
-                document.select(&sel).find_map(|el| {
-                    let has_key = el.value().classes().any(|c| c == config.genius.date_key);
-                    if has_key {
-                        let raw = el.text().collect::<String>().trim().to_string();
-                        parse_date(&raw)
-                    } else {
-                        None
-                    }
-                })
-            })
-        } else {
-            None
-        };
-
-        // フォールバック: 全spanから日付パターンで検索
-        configured.or_else(|| {
-            let span_sel = Selector::parse("span").ok()?;
-            document.select(&span_sel).find_map(|el| {
-                let text = el.text().collect::<String>().trim().to_string();
-                parse_date(&text)
-            })
-        })
+    let hit = match find_song(&api, artist, track, cancel) {
+        Ok(Some(hit)) => hit,
+        Ok(None) => return GeniusCheck::NotFound { tried: vec![guess] },
+        Err(e) => return GeniusCheck::NetworkError(e.to_string()),
     };
-
-    // アルバム名
-    let album_selector = Selector::parse("a[href=\"#primary-album\"]")
-        .map_err(|e| anyhow::anyhow!("Invalid album selector: {:?}", e))?;
-
-    let album = document
-        .select(&album_selector)
-        .next()
-        .map(|el| {
-            el.text()
-                .filter(|t| !t.trim().is_empty())
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty());
-
-    // クレジット情報（新構造: Credit__Container → 旧構造: SongInfo__Credit にフォールバック）
-    let link_selector = Selector::parse("a")
-        .map_err(|e| anyhow::anyhow!("Invalid link selector: {:?}", e))?;
-
-    let mut credits: Vec<Credit> = Vec::new();
-    let mut has_composer = false;
-
-    // 新構造: Credit__Container / Credit__Label / Credit__Contributor
-    if !config.genius.credit_key.is_empty() {
-        let new_credit_selector = Selector::parse(&format!(
-            ".Credit__Container-sc-{}-0",
-            config.genius.credit_key
-        ))
-        .map_err(|e| anyhow::anyhow!("Invalid new credit selector: {:?}", e))?;
-
-        let new_label_selector = Selector::parse(&format!(
-            ".Credit__Label-sc-{}-1",
-            config.genius.credit_key
-        ))
-        .map_err(|e| anyhow::anyhow!("Invalid new label selector: {:?}", e))?;
-
-        for credit_div in document.select(&new_credit_selector) {
-            if let Some(label_el) = credit_div.select(&new_label_selector).next() {
-                let role_raw = label_el.text().collect::<String>().trim().to_lowercase();
-                let role = if role_raw.ends_with('s') && role_raw != "lyrics" {
-                    role_raw.trim_end_matches('s').to_string()
-                } else {
-                    role_raw
-                };
-                let normalized_role = normalize_role(&role);
-                if let Some(normalized) = normalized_role {
-                    if normalized == "composer" {
-                        has_composer = true;
-                    }
-                    for link in credit_div.select(&link_selector) {
-                        let name = link.text().collect::<String>().trim().to_string();
-                        if !name.is_empty() {
-                            credits.push(Credit {
-                                role: normalized.to_string(),
-                                name,
-                                genius_id: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    if cancel.load(Ordering::Relaxed) {
+        return GeniusCheck::NetworkError("Cancelled".to_string());
     }
 
-    // 旧構造にフォールバック: SongInfo__Credit / SongInfo__Label
-    if credits.is_empty() {
-        let old_credit_selector = Selector::parse(&format!(
-            ".SongInfo__Credit-sc-{}-3",
-            config.genius.info_key
-        ))
-        .map_err(|e| anyhow::anyhow!("Invalid old credit selector: {:?}", e))?;
-
-        let old_label_selector = Selector::parse(&format!(
-            ".SongInfo__Label-sc-{}-4",
-            config.genius.info_key
-        ))
-        .map_err(|e| anyhow::anyhow!("Invalid old label selector: {:?}", e))?;
-
-        for credit_div in document.select(&old_credit_selector) {
-            if let Some(label_el) = credit_div.select(&old_label_selector).next() {
-                let role_raw = label_el.text().collect::<String>().trim().to_lowercase();
-                let role = if role_raw.ends_with('s') && role_raw != "lyrics" {
-                    role_raw.trim_end_matches('s').to_string()
-                } else {
-                    role_raw
-                };
-                let normalized_role = normalize_role(&role);
-                if let Some(normalized) = normalized_role {
-                    if normalized == "composer" {
-                        has_composer = true;
-                    }
-                    for link in credit_div.select(&link_selector) {
-                        let name = link.text().collect::<String>().trim().to_string();
-                        if !name.is_empty() {
-                            credits.push(Credit {
-                                role: normalized.to_string(),
-                                name,
-                                genius_id: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    let song = match api.song(hit.id) {
+        Ok(song) => song,
+        Err(e) => return GeniusCheck::NetworkError(e.to_string()),
+    };
+    match song_info(&song) {
+        Ok(info) => GeniusCheck::Found {
+            // 名前から組み立てたURLで当たらなかったら、その外れたURLを残す
+            failed_url: (!hit.url.eq_ignore_ascii_case(&guess)).then_some(guess),
+            url: hit.url,
+            info: Box::new(info),
+        },
+        // 曲名・アーティスト名が空＝実質見つからなかった扱い
+        Err(_) => GeniusCheck::NotFound { tried: vec![guess] },
     }
+}
 
-    // composerがある場合はwriterを除外
-    if has_composer {
-        credits.retain(|c| c.role != "writer");
-    }
+/// API の song から曲情報を作る
+fn song_info(song: &Value) -> Result<ScrapedSongInfo> {
+    let text = |v: &Value| v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-    // Lyricist → Composer → Arranger → Writer の順にソート
-    credits.sort_by_key(|c| role_order(&c.role));
-
-    if artist.is_empty() || track.is_empty() {
-        // Fallback: try meta[property="og:title"] content or <title> tag to derive artist and track.
-        let title_meta_sel = Selector::parse("meta[property=\"og:title\"]").ok();
-        if let Some(sel) = title_meta_sel {
-            if let Some(content) = document.select(&sel).next().and_then(|e| e.value().attr("content")) {
-                let mut s = content.trim().to_string();
-                // Remove trailing " | Genius" or " Lyrics"
-                if let Some(pos) = s.rfind(" | Genius") { s.truncate(pos); }
-                if s.to_lowercase().ends_with(" lyrics") {
-                    s.truncate(s.len().saturating_sub(7));
-                    s = s.trim().to_string();
-                }
-                // Try splitting by common separators
-                let seps = [" – ", " — ", " - ", "—", "–", " - "];
-                let mut parts: Vec<&str> = Vec::new();
-                for sep in &seps {
-                    if s.contains(sep) {
-                        parts = s.splitn(2, sep).collect();
-                        break;
-                    }
-                }
-                if parts.is_empty() {
-                    parts = s.splitn(2, " - ").collect();
-                }
-                if artist.is_empty() { artist = parts.get(0).map(|p| p.trim().to_string()).unwrap_or_default(); }
-                if track.is_empty() { track = parts.get(1).map(|p| p.trim().to_string()).unwrap_or_default(); }
-            }
-        }
-
-        // Another fallback: <title> tag
-        if (artist.is_empty() || track.is_empty()) {
-            if let Some(title_el) = document.select(&Selector::parse("title").unwrap()).next() {
-                let mut s = title_el.text().collect::<String>().trim().to_string();
-                if let Some(pos) = s.rfind(" | Genius") { s.truncate(pos); }
-                if s.to_lowercase().ends_with(" lyrics") { s.truncate(s.len().saturating_sub(7)); s = s.trim().to_string(); }
-                let seps = [" – ", " — ", " - ", "—", "–", " - "];
-                let mut parts: Vec<&str> = Vec::new();
-                for sep in &seps {
-                    if s.contains(sep) {
-                        parts = s.splitn(2, sep).collect();
-                        break;
-                    }
-                }
-                if parts.is_empty() { parts = s.splitn(2, " - ").collect(); }
-                if artist.is_empty() { artist = parts.get(0).map(|p| p.trim().to_string()).unwrap_or_default(); }
-                if track.is_empty() { track = parts.get(1).map(|p| p.trim().to_string()).unwrap_or_default(); }
-            }
-        }
-
-        if artist.is_empty() || track.is_empty() {
-            anyhow::bail!("Failed to extract artist or track name from page");
-        }
-    }
+    let artist = text(&song["primary_artist"]["name"]);
+    let track = text(&song["title"]);
+    let (Some(artist), Some(track)) = (artist, track) else {
+        anyhow::bail!("Genius song has no artist or title");
+    };
 
     Ok(ScrapedSongInfo {
         artist,
-        album,
-        date,
+        album: text(&song["album"]["name"]),
+        date: release_date(song),
         track,
-        credits,
+        credits: song_credits(song),
     })
+}
+
+/// リリース日（"2024-01-01"）。年や月だけのものは採らない
+fn release_date(song: &Value) -> Option<String> {
+    let c = &song["release_date_components"];
+    let ymd = (c["year"].as_i64(), c["month"].as_u64(), c["day"].as_u64());
+    let date = match ymd {
+        (Some(y), Some(m), Some(d)) => chrono::NaiveDate::from_ymd_opt(y as i32, m as u32, d as u32),
+        _ => song["release_date"]
+            .as_str()
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+    };
+    date.map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// 作詞・作曲・編曲・Writer のクレジットを Genius artist ID 付きで取り出す。
+/// "Written By" は writer_artists に、Composer / Lyricist / Arranger などは
+/// custom_performances に見出しごとに入っている。
+/// 作曲のクレジットがあれば Writer は外し、Lyricist → Composer → Arranger → Writer の順に並べる
+fn song_credits(song: &Value) -> Vec<Credit> {
+    let mut credits: Vec<Credit> = Vec::new();
+    let mut push = |role: &str, a: &Value| {
+        let Some(name) = a["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) else {
+            return;
+        };
+        if credits.iter().any(|c| c.role == role && c.name == name) {
+            return;
+        }
+        credits.push(Credit {
+            role: role.to_string(),
+            name: name.to_string(),
+            genius_id: a["id"].as_u64(),
+        });
+    };
+
+    for a in song["writer_artists"].as_array().into_iter().flatten() {
+        push("writer", a);
+    }
+    for cp in song["custom_performances"].as_array().into_iter().flatten() {
+        let Some(role) = role_from_label(cp["label"].as_str().unwrap_or("")) else {
+            continue;
+        };
+        for a in cp["artists"].as_array().into_iter().flatten() {
+            push(role, a);
+        }
+    }
+
+    if credits.iter().any(|c| c.role == "composer") {
+        credits.retain(|c| c.role != "writer");
+    }
+    credits.sort_by_key(|c| role_order(&c.role));
+    credits
 }
 
 /// 役割を正規化
@@ -559,28 +537,10 @@ fn role_order(role: &str) -> u8 {
     }
 }
 
-/// 日付をパース（"Jan 1, 2024" -> "2024-01-01"）
-fn parse_date(raw: &str) -> Option<String> {
-    let clean = raw.replace('.', "");
-
-    // chrono で パース
-    if let Ok(dt) = chrono::NaiveDate::parse_from_str(&clean, "%b %d, %Y") {
-        return Some(dt.format("%Y-%m-%d").to_string());
-    }
-
-    // 別のフォーマットを試す
-    if let Ok(dt) = chrono::NaiveDate::parse_from_str(&clean, "%B %d, %Y") {
-        return Some(dt.format("%Y-%m-%d").to_string());
-    }
-
-    None
-}
-
 // ========== Genius artist ID ==========
 //
 // クレジット名は Genius 側の改名で変わる（"Haewon (NMIXX)" → "HAEWON (해원)"）が、artist ID は変わらない。
 // 同じ ID の名前どうしを WriterAka に自動で紐付けるため、取り込み時に ID も取っておく。
-// クレジット欄のリンクは名前入りの URL だけで ID を持たないので、サイト内 API（genius.com/api/...、トークン不要）から引く。
 
 /// 曲にクレジットされている Genius アーティスト
 #[derive(Debug, Clone)]
@@ -603,39 +563,14 @@ fn role_from_label(label: &str) -> Option<&'static str> {
     normalize_role(role)
 }
 
-/// 曲ページの HTML から song ID を取り出す
-pub fn extract_song_id(html: &str) -> Option<u64> {
-    // 基本は <meta content="genius://songs/123">。ページの組み方が変わったとき用に埋め込み JSON も見る
-    let patterns = [
-        r"genius://songs/(\d+)",
-        r#"\\?"value\\?":\\?"Song\\?",\\?"key\\?":\\?"Annotatable Type\\?"\},\{\\?"value\\?":(\d+)"#,
-    ];
-    patterns
-        .iter()
-        .find_map(|p| Regex::new(p).ok()?.captures(html)?.get(1)?.as_str().parse().ok())
-}
-
-/// Genius のサイト内 API を叩いて "response" の中身を返す
-fn genius_api(client: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value> {
-    let (status, body) = genius_get(client, url)?;
-    if !status.is_success() {
-        anyhow::bail!("HTTP {} from {}", status, url);
-    }
-    let mut v: serde_json::Value =
-        serde_json::from_str(&body).context("Invalid JSON from Genius API")?;
-    Ok(v["response"].take())
-}
-
 /// 曲にクレジットされているアーティスト（作家・プロデューサー・その他の役割すべて）を ID 付きで取得
-pub fn fetch_song_artists(client: &reqwest::blocking::Client, song_id: u64) -> Result<Vec<GeniusArtist>> {
-    let resp = genius_api(client, &format!("https://genius.com/api/songs/{}", song_id))?;
-    let song = &resp["song"];
-    if song.is_null() {
-        anyhow::bail!("Song {} not found in Genius API", song_id);
-    }
+pub fn fetch_song_artists(api: &GeniusApi, song_id: u64) -> Result<Vec<GeniusArtist>> {
+    Ok(song_artists(&api.song(song_id)?))
+}
 
+fn song_artists(song: &Value) -> Vec<GeniusArtist> {
     let mut out: Vec<GeniusArtist> = Vec::new();
-    let mut push = |a: &serde_json::Value, is_writer: bool| {
+    let mut push = |a: &Value, is_writer: bool| {
         let (Some(id), Some(name)) = (a["id"].as_u64(), a["name"].as_str()) else {
             return;
         };
@@ -659,7 +594,7 @@ pub fn fetch_song_artists(client: &reqwest::blocking::Client, song_id: u64) -> R
             push(a, is_writer);
         }
     }
-    Ok(out)
+    out
 }
 
 /// 名前照合用のキー。大文字小文字・空白・記号・ゼロ幅文字の違いを無視する
@@ -702,90 +637,14 @@ pub fn match_artist<'a>(name: &str, artists: &'a [GeniusArtist]) -> Option<&'a G
         .or_else(|| artists.iter().find(|a| same_credit_name(&a.name, name)))
 }
 
-/// クレジットに Genius artist ID を付ける。
-/// ID は別名の紐付けにしか使わないので、取れなくても取り込みは止めない（後から --backfill-genius-ids で埋められる）
-fn attach_genius_ids(client: &reqwest::blocking::Client, html: &str, info: &mut ScrapedSongInfo) {
-    let Some(song_id) = extract_song_id(html) else {
-        return;
-    };
-    let Ok(artists) = fetch_song_artists(client, song_id) else {
-        return;
-    };
-    for credit in &mut info.credits {
-        credit.genius_id = match_artist(&credit.name, &artists).map(|a| a.id);
-    }
-}
-
-/// 過去データの ID 補完用: 曲の song ID を探す。
-/// まず検索 API で引き、だめなら取り込み時と同じ URL 候補を順に開いてページから取り出す
-pub fn find_song_id(client: &reqwest::blocking::Client, artist: &str, track: &str) -> Result<Option<u64>> {
-    if let Some(id) = search_song_id(client, artist, track)? {
-        return Ok(Some(id));
-    }
-    for url in genius_url_candidates(artist, track) {
-        // Geniusに連打しない
-        std::thread::sleep(Duration::from_millis(300));
-        let (status, html) = genius_get(client, &url)?;
-        if status.is_success() {
-            if let Some(id) = extract_song_id(&html) {
-                return Ok(Some(id));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// 検索 API で曲を探す。
-/// 上位には翻訳・ローマ字表記のページ（"Genius-..." の URL）が並ぶので除外し、
-/// アーティスト名と曲名の両方が合うものだけを採る
-fn search_song_id(client: &reqwest::blocking::Client, artist: &str, track: &str) -> Result<Option<u64>> {
-    let url = reqwest::Url::parse_with_params(
-        "https://genius.com/api/search/song",
-        &[("q", format!("{} {}", artist, track))],
-    )?;
-    let resp = genius_api(client, url.as_str())?;
-
-    // "CHAERYEONG & ITZY" → "chaeryeong"。共演曲は先頭のアーティストだけで照合する
-    let main_artist = artist
-        .split(['&', ',', '('])
-        .next()
-        .unwrap_or(artist)
-        .split(" x ")
-        .next()
-        .unwrap_or(artist);
-    let artist_key = name_key(main_artist);
-    let track_key = name_key(track);
-    let track_core = name_key(&strip_trailing_parens(&strip_feat(track)));
-
-    let hits: Vec<&serde_json::Value> = resp["sections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|s| s["hits"].as_array().into_iter().flatten())
-        .map(|h| &h["result"])
-        .filter(|r| {
-            let url = r["url"].as_str().unwrap_or("");
-            let names = name_key(r["artist_names"].as_str().unwrap_or(""));
-            !url.starts_with("https://genius.com/Genius-")
-                && !artist_key.is_empty()
-                && names.contains(&artist_key)
-        })
-        .collect();
-
-    let title_key = |r: &serde_json::Value| name_key(r["title"].as_str().unwrap_or(""));
-    let found = hits
-        .iter()
-        .find(|r| title_key(r) == track_key)
-        .or_else(|| {
-            hits.iter()
-                .find(|r| !track_core.is_empty() && title_key(r).contains(&track_core))
-        });
-    Ok(found.and_then(|r| r["id"].as_u64()))
+/// 過去データの ID 補完用: 曲の song ID を探す
+pub fn find_song_id(api: &GeniusApi, artist: &str, track: &str) -> Result<Option<u64>> {
+    Ok(find_song(api, artist, track, &AtomicBool::new(false))?.map(|h| h.id))
 }
 
 /// アーティストの別名（Genius の "Also known as"）。改名前の名前が残っていることが多い
-pub fn fetch_alternate_names(client: &reqwest::blocking::Client, artist_id: u64) -> Result<Vec<String>> {
-    let resp = genius_api(client, &format!("https://genius.com/api/artists/{}", artist_id))?;
+pub fn fetch_alternate_names(api: &GeniusApi, artist_id: u64) -> Result<Vec<String>> {
+    let resp = api.get(&format!("/artists/{}", artist_id), &[])?;
     Ok(resp["artist"]["alternate_names"]
         .as_array()
         .into_iter()
@@ -811,17 +670,24 @@ fn artist_slug(name: &str) -> String {
 /// 旧名のアーティストページを開いて、今の artist ID を返す。
 /// 改名・統合されたページは旧 URL から新 URL へ 301 で飛ぶので、
 /// 別名リストに旧名が残っていない改名（"Ido (DEU)" → "Ido (Producer)"）も辿れる。
-/// よくある名前だと同名の別人のページに当たるので、呼び出し側で曲のクレジットに含まれるか確かめること
-pub fn resolve_artist_by_old_name(client: &reqwest::blocking::Client, name: &str) -> Result<Option<u64>> {
+/// よくある名前だと同名の別人のページに当たるので、呼び出し側で曲のクレジットに含まれるか確かめること。
+/// 公式 API には名前から引く手段が無いのでページを直接開く。Cloudflare に弾かれている間は None になる
+pub fn resolve_artist_by_old_name(api: &GeniusApi, name: &str) -> Result<Option<u64>> {
     let slug = artist_slug(name);
     if slug.is_empty() {
         return Ok(None);
     }
-    // reqwest は既定でリダイレクトを辿る
-    let (status, html) = genius_get(client, &format!("https://genius.com/artists/{}", slug))?;
-    if !status.is_success() {
+    // reqwest は既定でリダイレクトを辿る。トークンはページ側に送らない
+    let response = api
+        .client
+        .get(format!("https://genius.com/artists/{}", slug))
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .context("Failed to fetch page")?;
+    if !response.status().is_success() {
         return Ok(None);
     }
+    let html = response.text().context("Failed to read response")?;
     let re = Regex::new(r"Artist ID&quot;,&quot;value&quot;:(\d+)").unwrap();
     Ok(re.captures(&html).and_then(|c| c[1].parse().ok()))
 }
@@ -1454,10 +1320,25 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_date() {
-        assert_eq!(parse_date("Jan 1, 2024"), Some("2024-01-01".to_string()));
-        assert_eq!(parse_date("Dec. 25, 2023"), Some("2023-12-25".to_string()));
+    fn test_release_date() {
+        let full = serde_json::json!({"release_date_components": {"year": 2024, "month": 1, "day": 5}});
+        assert_eq!(release_date(&full), Some("2024-01-05".to_string()));
+        let year_only = serde_json::json!({"release_date_components": {"year": 2024, "month": null, "day": null}});
+        assert_eq!(release_date(&year_only), None);
+        let string_only = serde_json::json!({"release_date": "2023-12-25"});
+        assert_eq!(release_date(&string_only), Some("2023-12-25".to_string()));
+        assert_eq!(release_date(&serde_json::json!({})), None);
     }
+}
+
+/// live テスト用: config.toml のトークン（無ければ環境変数 GENIUS_ACCESS_TOKEN）
+#[cfg(test)]
+fn live_config() -> Config {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1498,19 +1379,6 @@ mod genius_id_tests {
     }
 
     #[test]
-    fn song_id_from_html() {
-        assert_eq!(
-            extract_song_id(r#"<meta content="genius://songs/8822028" name="twitter:app:url:iphone">"#),
-            Some(8822028)
-        );
-        assert_eq!(
-            extract_song_id(r#"[{\"value\":\"Song\",\"key\":\"Annotatable Type\"},{\"value\":8822028,\"key\":\"Annotatable ID\"}]"#),
-            Some(8822028)
-        );
-        assert_eq!(extract_song_id("<html></html>"), None);
-    }
-
-    #[test]
     fn role_labels() {
         assert_eq!(role_from_label("Composers"), Some("composer"));
         assert_eq!(role_from_label("Lyrics"), Some("lyricist"));
@@ -1520,24 +1388,25 @@ mod genius_id_tests {
     #[test]
     #[ignore]
     fn live_song_artists_and_old_names() {
-        let client = genius_client().unwrap();
-        let id = find_song_id(&client, "NMIXX", "Love Me Like This").unwrap().expect("song");
-        let artists = fetch_song_artists(&client, id).unwrap();
+        let api = GeniusApi::new(&live_config()).unwrap();
+        let id = find_song_id(&api, "NMIXX", "Love Me Like This").unwrap().expect("song");
+        let artists = fetch_song_artists(&api, id).unwrap();
         let haewon = artists.iter().find(|a| a.id == 3046012).expect("HAEWON");
         println!("{} {:?}", id, haewon);
-        assert!(fetch_alternate_names(&client, 3046012).unwrap().iter().any(|n| n == "Haewon (NMIXX)"));
-        assert_eq!(resolve_artist_by_old_name(&client, "Ido (DEU)").unwrap(), Some(2517705));
-        // 翻訳ページしか上位に来ない曲も URL 候補で見つかる
-        assert!(find_song_id(&client, "CORTIS", "ACAI").unwrap().is_some());
+        assert!(fetch_alternate_names(&api, 3046012).unwrap().iter().any(|n| n == "Haewon (NMIXX)"));
+        // 検索の上位に翻訳ページが並ぶ曲も見つかる
+        assert!(find_song_id(&api, "CORTIS", "ACAI").unwrap().is_some());
     }
 
     #[test]
     #[ignore]
-    fn live_scrape_attaches_ids() {
-        let info = scrape_genius("https://genius.com/Nmixx-love-me-like-this-lyrics", &Config::default()).unwrap();
+    fn live_fetch_attaches_ids() {
+        let info = fetch_genius("NMIXX", "Love Me Like This", &live_config()).unwrap();
+        println!("{} / {} album={:?} date={:?}", info.artist, info.track, info.album, info.date);
         for c in &info.credits {
             println!("{} {} {:?}", c.role, c.name, c.genius_id);
         }
+        assert!(!info.credits.is_empty());
         assert!(info.credits.iter().all(|c| c.genius_id.is_some()));
     }
 }
@@ -1562,18 +1431,127 @@ mod autoadd_tests {
     }
 
     #[test]
+    fn title_variants() {
+        assert_eq!(title_rank("SIGN (Japanese Ver.)", "SIGN - Japanese Ver."), Some(0));
+        assert_eq!(title_rank("Aerotherapy (풍선인간)", "풍선인간 (Aerotherapy)"), Some(0));
+        assert_eq!(title_rank("Touch", "Touch (Y2K Unit)"), Some(1));
+        assert_eq!(title_rank("Rockstar", "Rockstar (feat. Foo)"), Some(1));
+        assert_eq!(title_rank("풍선인간 (Aerotherapy)", "Aerotherapy"), Some(2));
+        assert_eq!(title_rank("Touch My Body", "Touch"), None);
+    }
+
+    fn hit(id: u64, url: &str, artist_names: &str, title: &str) -> Value {
+        serde_json::json!({"id": id, "url": url, "artist_names": artist_names, "title": title})
+    }
+
+    #[test]
+    fn pick_skips_translations_and_prefers_url_match() {
+        let hits = vec![
+            hit(1, "https://genius.com/Genius-romanizations-izna-sign-romanized-lyrics", "Genius Romanizations", "izna - SIGN (Romanized)"),
+            hit(2, "https://genius.com/Izna-sign-lyrics", "izna (이즈나)", "SIGN"),
+            hit(3, "https://genius.com/Izna-sign-japanese-ver-lyrics", "izna (이즈나)", "SIGN (Japanese Ver.)"),
+        ];
+        // 名前から組み立てた URL と一致するものが、検索順より優先される
+        let picked = pick_song(&hits, "izna", "SIGN - Japanese Ver.").unwrap();
+        assert_eq!(picked["id"], 3);
+        let picked = pick_song(&hits, "izna", "SIGN").unwrap();
+        assert_eq!(picked["id"], 2);
+    }
+
+    #[test]
+    fn pick_by_title_requires_artist() {
+        let hits = vec![
+            hit(1, "https://genius.com/Other-touch-lyrics", "Other Artist", "Touch"),
+            hit(2, "https://genius.com/Verivery-touch-my-body-lyrics", "VERIVERY (베리베리)", "Touch My Body"),
+            hit(3, "https://genius.com/Verivery-touch-y2k-lyrics", "VERIVERY (베리베리)", "Touch"),
+        ];
+        let picked = pick_song(&hits, "VERIVERY", "Touch (Y2K Unit)").unwrap();
+        assert_eq!(picked["id"], 3);
+        assert!(pick_song(&hits, "NMIXX", "Touch").is_none());
+    }
+
+    #[test]
+    fn translation_fallback() {
+        let hits = vec![
+            hit(1, "https://genius.com/Genius-romanizations-rescene-with-romanized-lyrics", "Genius Romanizations", "RESCENE - With (Romanized)"),
+            hit(2, "https://genius.com/Genius-english-translations-rescene-with-english-translation-lyrics", "Genius English Translations", "RESCENE - With (English Translation)"),
+            hit(3, "https://genius.com/Genius-english-translations-rescene-runaway-english-translation-lyrics", "Genius English Translations", "RESCENE - Runaway (English Translation)"),
+            hit(4, "https://genius.com/Urban-rescue-without-you-lyrics", "Urban Rescue", "Without You"),
+        ];
+        // 本家が検索結果に無い
+        assert!(pick_song(&hits, "RESCENE", "With").is_none());
+        // 別の曲・別アーティストの翻訳は拾わない
+        assert_eq!(translation_ids(&hits, "RESCENE", "With"), vec![1, 2]);
+        assert!(translation_ids(&hits, "NMIXX", "With").is_empty());
+
+        let song = serde_json::json!({
+            "song_relationships": [
+                {"relationship_type": "samples", "songs": []},
+                {"relationship_type": "translation_of", "songs": [
+                    {"id": 14496511, "url": "https://genius.com/Rescene-with-lyrics", "artist_names": "RESCENE (리센느)", "title": "With"}
+                ]}
+            ]
+        });
+        let originals = translation_originals(&song);
+        let picked = pick_song(&originals, "RESCENE", "With").and_then(song_hit).unwrap();
+        assert_eq!(picked.id, 14496511);
+        assert_eq!(picked.url, "https://genius.com/Rescene-with-lyrics");
+    }
+
+    #[test]
+    fn song_info_from_api() {
+        let song = serde_json::json!({
+            "title": "Love Me Like This",
+            "primary_artist": {"id": 1, "name": "NMIXX"},
+            "album": {"name": "expérgo"},
+            "release_date_components": {"year": 2023, "month": 3, "day": 20},
+            "writer_artists": [{"id": 10, "name": "Writer A"}, {"id": 11, "name": "Composer B"}],
+            "producer_artists": [{"id": 12, "name": "Producer C"}],
+            "custom_performances": [
+                {"label": "Composers", "artists": [{"id": 11, "name": "Composer B"}]},
+                {"label": "Lyricists", "artists": [{"id": 10, "name": "Writer A"}]},
+                {"label": "Mixing Engineer", "artists": [{"id": 13, "name": "Engineer D"}]}
+            ]
+        });
+        let info = song_info(&song).unwrap();
+        assert_eq!(info.artist, "NMIXX");
+        assert_eq!(info.track, "Love Me Like This");
+        assert_eq!(info.album.as_deref(), Some("expérgo"));
+        assert_eq!(info.date.as_deref(), Some("2023-03-20"));
+        // 作曲があるので Writer は外れ、Lyricist → Composer の順
+        let credits: Vec<(&str, &str, Option<u64>)> = info
+            .credits
+            .iter()
+            .map(|c| (c.role.as_str(), c.name.as_str(), c.genius_id))
+            .collect();
+        assert_eq!(
+            credits,
+            vec![("lyricist", "Writer A", Some(10)), ("composer", "Composer B", Some(11))]
+        );
+
+        let artists = song_artists(&song);
+        assert_eq!(artists.len(), 4);
+        assert!(artists.iter().find(|a| a.id == 12).is_some_and(|a| !a.is_writer));
+        assert!(artists.iter().find(|a| a.id == 13).is_some_and(|a| !a.is_writer));
+
+        assert!(song_info(&serde_json::json!({"title": "X"})).is_err());
+    }
+
+    #[test]
     #[ignore]
     fn live_check() {
-        let cfg = Config::default();
+        let cfg = live_config();
         let cancel = AtomicBool::new(false);
         for (a, t) in [
+            ("oftheblue", "풍선인간 (Aerotherapy)"),
             ("Hearts2Hearts", "Moonride"),
             ("ALL(H)OURS", "DANG DANG"),
             ("izna", "SIGN - Japanese Ver."),
             ("VERIVERY", "Touch (Y2K Unit)"),
             ("CHUNG HA", "México"),
+            ("RESCENE", "With"),
         ] {
-            let r = check_genius_candidates(a, t, &cfg, &cancel);
+            let r = check_genius(a, t, &cfg, &cancel);
             match &r {
                 GeniusCheck::Found { url, info, failed_url } => {
                     println!("OK   {} / {} -> {} (was: {:?}) date={:?}", a, t, url, failed_url, info.date);

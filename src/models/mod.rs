@@ -206,6 +206,7 @@ pub struct BpmTrackInfo {
 /// 設定ファイル
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
     pub genius: GeniusConfig,
     pub database: DatabaseConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,14 +222,12 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeniusConfig {
-    pub header_key: String,
-    pub info_key: String,
-    pub date_key: String,
-    /// Credit__Container/Label/Contributor用キー（新構造）
+    /// 公式 API のアクセストークン（https://genius.com/api-clients で発行する Client Access Token）。
+    /// 空なら環境変数 GENIUS_ACCESS_TOKEN を見る
     #[serde(default)]
-    pub credit_key: String,
+    pub access_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,12 +245,7 @@ pub struct LastfmConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            genius: GeniusConfig {
-                header_key: "908aafe9".to_string(),
-                info_key: "56e36c75".to_string(),
-                date_key: "hFYGNw".to_string(),
-                credit_key: "96426b7f".to_string(),
-            },
+            genius: GeniusConfig::default(),
             database: DatabaseConfig {
                 path: "kpop.db".to_string(),
             },

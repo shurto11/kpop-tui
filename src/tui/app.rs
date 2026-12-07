@@ -698,19 +698,20 @@ impl App {
 
         std::thread::spawn(move || {
             let mut consecutive_net_errors = 0;
+            let mut last_error = String::new();
 
             for (id, seq, artist, track) in targets {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
 
-                let result =
-                    crate::scraper::check_genius_candidates(&artist, &track, &config, &cancel);
+                let result = crate::scraper::check_genius(&artist, &track, &config, &cancel);
 
-                // ネットワークが落ちている状態で全件叩き続けても時間の無駄なので、
+                // ネットワークが落ちている・トークンが無い状態で全件叩き続けても時間の無駄なので、
                 // 連続で失敗したらスキャンごと打ち切る
-                if matches!(result, crate::scraper::GeniusCheck::NetworkError(_)) {
+                if let crate::scraper::GeniusCheck::NetworkError(e) = &result {
                     consecutive_net_errors += 1;
+                    last_error = e.clone();
                 } else {
                     consecutive_net_errors = 0;
                 }
@@ -720,9 +721,7 @@ impl App {
                 }
 
                 if consecutive_net_errors >= 3 {
-                    let _ = tx.send(AutoAddMsg::Aborted(
-                        "Network error - check your connection".to_string(),
-                    ));
+                    let _ = tx.send(AutoAddMsg::Aborted(format!("Genius error - {}", last_error)));
                     return;
                 }
 

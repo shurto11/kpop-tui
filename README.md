@@ -51,10 +51,7 @@ kpop-tui
 
 ```toml
 [genius]
-header_key = "..."   # 曲ヘッダー部分の CSS クラスのハッシュ
-info_key   = "..."   # 曲情報部分
-date_key   = "..."   # リリース日ラベル
-credit_key = "..."   # クレジット欄（Credit__Container 等）
+access_token = "..." # Genius 公式 API の Client Access Token
 
 [database]
 path = "kpop.db"     # データディレクトリからの相対パス
@@ -64,9 +61,9 @@ user    = "..."      # Last.fm のユーザー名
 api_key = "..."      # https://www.last.fm/api/account/create で発行
 ```
 
-`[genius]` のキーは Genius のページに付いている CSS クラス名のハッシュ部分。
-Genius 側の更新で変わることがあり、そのときはスクレイピングで情報が取れなくなるので、
-ブラウザの開発者ツールで新しいクラス名を確認して書き換える。
+`access_token` は [Genius の API Clients](https://genius.com/api-clients) でクライアントを作り、
+「Generate Access Token」で出る Client Access Token を書く（空なら環境変数 `GENIUS_ACCESS_TOKEN` を見る）。
+Genius の曲ページとサイト内 API は Cloudflare でブラウザ以外を弾くので、公式 API だけを使う。
 
 ## 画面構成
 
@@ -101,16 +98,17 @@ Spotify のジャケット（ASCII アート）を表示する。該当曲がな
 
 - **AutoAdd** — Spotify のお気に入りのうち、Log の最新曲より後に追加された曲を候補にする
   （最新曲がお気に入りに無ければ全件）。各曲について:
-  1. Genius のページがあるか確認する。URL の候補を段階的に崩して最大5本試す
-     （括弧・`feat.`・` - Japanese Ver.` などを除去、アクセント除去）。
+  1. Genius 公式 API で曲を検索する。翻訳・ローマ字表記のページを除き、
+     名前から組み立てた URL（括弧・`feat.`・` - Japanese Ver.` などを段階的に除去）と一致する曲、
+     次にアーティスト名が合って曲名が近い曲を採る。
   2. songbpm.com から BPM 候補を取り、Spotify ID が一致するものを優先して並べる。
 
-  行の状態は `[✓]` あり / `[✗]` 全候補が 404 / `[!]` ネットワークエラー /
+  行の状態は `[✓]` あり / `[✗]` 見つからない / `[!]` 通信・トークンのエラー /
   `[dup]` 登録済み / `artist not registered` ArtistData 未登録。
   ✗ の行は Track・Artist を手で直すか、候補から外す。
   `Enter` で、お気に入りに入れた古い順に CreditData と TrackData へまとめて追加する。
   ArtistData 未登録のアーティストが残っている間は追加できない。
-- **CreditData** — Artist と Track を入力すると Genius をスクレイピングし、
+- **CreditData** — Artist と Track を入力すると Genius 公式 API で曲を検索し、
   lyricist / composer / arranger / writer のクレジットを1人1行で登録する。
   アーティストが ArtistData に無ければ、そのまま ArtistData の入力に移る。
 
@@ -248,7 +246,8 @@ kpop-tui --sync-lastfm            # Last.fm の scrobble を取り込む（TUI �
 
 `--backfill-genius-ids` は、ID を記録するようになる前に取り込んだ曲のためのもの。
 ID の無い名前を含む曲を Genius で引き直し、今のクレジットと名前を突き合わせる。
-改名で名前が合わないときは、Genius の別名（Also known as）と、旧名のページ URL のリダイレクトで辿る。
+改名で名前が合わないときは、Genius の別名（Also known as）と、旧名のページ URL のリダイレクトで辿る
+（ページの方は Cloudflare に弾かれている間は使えず、別名だけで照合する）。
 1曲ごとに保存するので途中で止めても次回は続きから進む（全曲で数十分かかる）。
 最後に、自動で紐付けた名前と、ID が付かなかった名前（WriterAka で手作業する対象）を一覧で出す。
 TUI を閉じてから実行すること。
@@ -290,7 +289,7 @@ Tailscale で tailnet 内だけに公開する。
 
 | サービス | 使い方 |
 | --- | --- |
-| Genius | 曲ページをスクレイピングしてクレジット・アルバム・リリース日を取得 |
+| Genius API | 曲を検索し、クレジット・アルバム・リリース日・作家の artist ID を取得（要アクセストークン） |
 | songbpm.com | BPM・曲の長さ・Spotify URL の候補を取得 |
 | Spotify Web API | お気に入り一覧の取得（AutoAdd）。トークンは spotatui のキャッシュを読むだけで、書き戻さない |
 | Spotify oEmbed | ジャケット画像の URL を取得 |

@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::models::{ArtistData, BpmTrackInfo, Credit, CreditData, ScrapedSongInfo, TrackData, WriterData, parse_genres, genres_to_string};
-use crate::scraper::{make_url, scrape_genius, search_songbpm};
+use crate::scraper::{fetch_genius, make_url, search_songbpm};
 use crate::tui::app::{App, AutoAddBpmStatus, AutoAddMsg, AutoAddPhase, AutoAddRow, AutoAddStatus, FormField, Mode, Screen, TrackFilter, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
 
 /// キー入力を処理
@@ -1606,16 +1606,15 @@ fn handle_confirm(app: &mut App) {
                     return;
                 }
 
-                let url = make_url(&artist, &track);
                 let config = app.config.clone();
 
                 let (tx, rx) = mpsc::channel();
                 app.loading = true;
-                app.loading_message = format!("Fetching: {}", url);
+                app.loading_message = format!("Searching Genius: {} - {}", artist, track);
                 app.scrape_receiver = Some(rx);
 
                 std::thread::spawn(move || {
-                    let result = scrape_genius(&url, &config);
+                    let result = fetch_genius(&artist, &track, &config);
                     let _ = tx.send(result.map_err(|e| e.to_string()));
                 });
             }

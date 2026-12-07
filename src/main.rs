@@ -52,7 +52,7 @@ fn main() -> Result<()> {
 
     // 取り込み済みのクレジット名に Genius artist ID を付け、同じ ID の名前を Aka に紐付ける
     if args.len() >= 2 && args[1] == "--backfill-genius-ids" {
-        backfill::backfill_genius_ids(&db)?;
+        backfill::backfill_genius_ids(&db, &config)?;
         return Ok(());
     }
 

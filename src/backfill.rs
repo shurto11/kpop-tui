@@ -14,21 +14,22 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::db::Database;
-use crate::scraper::{self, GeniusArtist};
+use crate::models::Config;
+use crate::scraper::{self, GeniusApi, GeniusArtist};
 
 /// Geniusに連打しない
 const INTERVAL: Duration = Duration::from_millis(300);
 /// 名前ごとに試す曲数の上限。今のクレジットに見つからない名前のために全曲を回らないようにする
 const MAX_TRIES_PER_NAME: usize = 3;
 
-pub fn backfill_genius_ids(db: &Database) -> Result<()> {
+pub fn backfill_genius_ids(db: &Database, config: &Config) -> Result<()> {
     let tracks = db.get_tracks_missing_genius_ids()?;
     println!("{} songs have credits without Genius ID", tracks.len());
     if tracks.is_empty() {
         return Ok(());
     }
 
-    let client = scraper::genius_client()?;
+    let api = GeniusApi::new(config)?;
     let mut resolved: HashSet<String> = HashSet::new();
     let mut tries: HashMap<String, usize> = HashMap::new();
     let mut alt_cache: HashMap<u64, Vec<String>> = HashMap::new();
@@ -49,7 +50,7 @@ pub fn backfill_genius_ids(db: &Database) -> Result<()> {
         print!("[{}/{}] {} - {} ... ", i + 1, tracks.len(), artist, track);
         let _ = std::io::stdout().flush();
 
-        let artists = match song_artists(&client, artist, track) {
+        let artists = match song_artists(&api, artist, track) {
             Ok(Some(a)) => {
                 consecutive_errors = 0;
                 a
@@ -77,7 +78,7 @@ pub fn backfill_genius_ids(db: &Database) -> Result<()> {
 
         let mut matched: Vec<(String, u64)> = Vec::new();
         for name in &todo {
-            match match_name(&client, name, &artists, &mut alt_cache) {
+            match match_name(&api, name, &artists, &mut alt_cache) {
                 Some(id) => {
                     matched.push(((*name).clone(), id));
                     resolved.insert((*name).clone());
@@ -118,22 +119,18 @@ pub fn backfill_genius_ids(db: &Database) -> Result<()> {
 }
 
 /// 曲を探して、クレジットされているアーティストを ID 付きで返す
-fn song_artists(
-    client: &reqwest::blocking::Client,
-    artist: &str,
-    track: &str,
-) -> Result<Option<Vec<GeniusArtist>>> {
+fn song_artists(api: &GeniusApi, artist: &str, track: &str) -> Result<Option<Vec<GeniusArtist>>> {
     std::thread::sleep(INTERVAL);
-    let Some(song_id) = scraper::find_song_id(client, artist, track)? else {
+    let Some(song_id) = scraper::find_song_id(api, artist, track)? else {
         return Ok(None);
     };
     std::thread::sleep(INTERVAL);
-    Ok(Some(scraper::fetch_song_artists(client, song_id)?))
+    Ok(Some(scraper::fetch_song_artists(api, song_id)?))
 }
 
 /// DB の名前を曲の今のクレジットと突き合わせて ID を返す
 fn match_name(
-    client: &reqwest::blocking::Client,
+    api: &GeniusApi,
     name: &str,
     artists: &[GeniusArtist],
     alt_cache: &mut HashMap<u64, Vec<String>>,
@@ -146,7 +143,7 @@ fn match_name(
     for a in artists.iter().filter(|a| a.is_writer) {
         let alts = alt_cache.entry(a.id).or_insert_with(|| {
             std::thread::sleep(INTERVAL);
-            scraper::fetch_alternate_names(client, a.id).unwrap_or_default()
+            scraper::fetch_alternate_names(api, a.id).unwrap_or_default()
         });
         if alts.iter().any(|alt| scraper::same_credit_name(alt, name)) {
             return Some(a.id);
@@ -156,6 +153,6 @@ fn match_name(
     // 別名に残っていない改名も、旧URLのリダイレクトで辿れる。
     // ただし同名の別人のページに当たることがあるので、曲のクレジットにある ID だけ採る
     std::thread::sleep(INTERVAL);
-    let id = scraper::resolve_artist_by_old_name(client, name).ok().flatten()?;
+    let id = scraper::resolve_artist_by_old_name(api, name).ok().flatten()?;
     artists.iter().any(|a| a.id == id).then_some(id)
 }
