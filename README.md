@@ -7,7 +7,7 @@ Genius からクレジットを、songbpm.com から BPM を取り込み、Write
 - データは SQLite（`kpop.db`）1ファイル
 - Spotify のお気に入りから新しい曲をまとめて取り込む **AutoAdd**
 - spotatui 経由で曲を再生しながら閲覧、イントロ当ての **Quiz**
-- 曲ごとの**再生回数**（過去分は Spotify のデータダウンロード、以降は Last.fm）
+- 曲ごとの**再生回数**（過去分は Spotify のデータダウンロード、以降は ListenBrainz）
 - 同じ DB を読み取り専用で開くブラウザ版 `kpop-web`（[web/README.md](web/README.md)）
 
 ## 必要なもの
@@ -17,7 +17,7 @@ Genius からクレジットを、songbpm.com から BPM を取り込み、Write
 | ビルド | Rust（edition 2021） |
 | AutoAdd・再生・Quiz | [spotatui](https://github.com/LargeModGames/spotatui)（認証済みであること） |
 | 終了時の SQL ダンプ push | `python3`、`git`、データ用リポジトリ `kpop-tui-data` |
-| 再生回数 | Spotify と連携した Last.fm アカウントと API キー、Spotify の拡張ストリーミング再生履歴 |
+| 再生回数 | Spotify と連携した ListenBrainz アカウント（YouTube は Web Scrobbler から）、Spotify の拡張ストリーミング再生履歴 |
 | ブラウザ版の公開 | Tailscale |
 
 spotatui が無くても、手動入力・検索・閲覧は使える。
@@ -56,9 +56,8 @@ access_token = "..." # Genius 公式 API の Client Access Token
 [database]
 path = "kpop.db"     # データディレクトリからの相対パス
 
-[lastfm]             # 無ければ Last.fm の同期をしない
-user    = "..."      # Last.fm のユーザー名
-api_key = "..."      # https://www.last.fm/api/account/create で発行
+[listenbrainz]       # 無ければ再生回数の同期をしない
+user = "..."         # ListenBrainz のユーザー名（公開 API なのでトークンは要らない）
 ```
 
 `access_token` は [Genius の API Clients](https://genius.com/api-clients) でクライアントを作り、
@@ -186,32 +185,42 @@ Artist → Track を補完から選んで答える。`p` でパス。
 View > TrackData の Plays 列に、曲ごとの再生回数を出す。
 Search > TrackSearch の Plays 枠には、その曲の年ごとの再生回数を横棒で、月ごとの再生回数を縦棒で出す
 （最初に再生した月から今月まで。枠に入りきらない古い年・月は切る）。多い月3つは棒の下に回数も書く。
-2つの元データを足し合わせる。
+3つの元データを足し合わせる。
 
 | 期間 | 元データ | 取り込み |
 | --- | --- | --- |
 | 過去 | Spotify のデータダウンロード（拡張ストリーミング再生履歴） | `--import-spotify-history` で一度だけ |
-| それ以降 | Last.fm の scrobble | TUI 起動中に1分ごと（`--sync-lastfm` でも可） |
+| 〜2026-11 | Last.fm の scrobble | 取り込み済み（もう取らない） |
+| それ以降 | ListenBrainz（Spotify 連携と、YouTube を送る Web Scrobbler） | TUI 起動中に1分ごと（`--sync-listenbrainz` でも可） |
 
-- 両方に入っている期間は、データダウンロードの最後の再生より後の Last.fm だけを数える（二重に数えない）。
+- 元データどうしで重なる期間は、前の元データの最後の再生より後だけを数える（二重に数えない）。
+  データダウンロードを後から取り込み直すと、その期間は scrobble ではなくデータダウンロードで数える。
+- Last.fm は 2026年12月から API の読み取りが Pro 必須になった（scrobble の送信は無料のまま）ので、取り込みを止めた。
+- ListenBrainz の Spotify 連携は再生を数時間遅れて取り込むことがあるので、同期のたびに前日分から取り直す
+  （毎分見るのは件数だけで、増えたときだけ再生を取る）。Spotify 連携の再生の時刻は聴き終えた時刻なので、
+  曲の長さを引いて開始時刻に揃える。
 - データダウンロードは30秒以上聴いた再生だけを数える（Spotify 自身が1再生と数える基準）。
   30秒未満の再生も取り込み、下の名前の対応を覚えるのにだけ使う。
-- 曲との突き合わせは、データダウンロードは Spotify のトラックID、Last.fm は名前で行う。
+- 曲との突き合わせは、Spotify のトラックID（データダウンロードと ListenBrainz の Spotify 連携）か、
+  名前（Last.fm と YouTube）で行う。
   Genius と Spotify で曲名の書き方が違う（`여우비 (Crush)` と `Crush` など）ので、括弧の外・中や
   連名の1人ずつでも比べる。Remix・Japanese Ver. などの版違いは別の曲として数えない。
-  データダウンロードで ID が一致した曲の Spotify 側の名前を覚えておき、別 ID の同じ曲や Last.fm の照合にも使う
+  データダウンロードで ID が一致した曲の Spotify 側の名前を覚えておき、別 ID の同じ曲や名前しか無い再生の照合にも使う
   （連名の曲は Spotify 側で先頭の名義になる。KISS OF LIFE の `Superpower` は VALORANT 名義など）。
 
 ### 準備
 
-1. Last.fm のアカウントを作り、設定 → Applications → Spotify Scrobbling で Spotify と連携する。
-   データダウンロードより先に連携しておかないと、その間の再生が抜ける。
-2. [API アカウントを作成](https://www.last.fm/api/account/create)して API キーを取り、`config.toml` の `[lastfm]` に書く。
-3. Spotify の[プライバシー設定](https://www.spotify.com/account/privacy/)で **Extended streaming history** を申請する（届くまで最大30日）。
+1. [ListenBrainz](https://listenbrainz.org/) のアカウントを作り、Settings → Connect services で Spotify を連携する
+   （再生履歴の記録を有効にする）。連携より前の再生は直近50曲しか入らないので、データダウンロードより先に連携しておく。
+2. YouTube の再生も数えるなら、Chrome の [Web Scrobbler](https://web-scrobbler.com/) の送信先に ListenBrainz を追加する
+   （ListenBrainz の設定にある User token を入れる）。ListenBrainz 側で Last.fm は接続しない
+   （Spotify と Web Scrobbler の再生が Last.fm 経由でも届き、同じ再生が2回入る）。
+3. `config.toml` の `[listenbrainz]` にユーザー名を書く。
+4. Spotify の[プライバシー設定](https://www.spotify.com/account/privacy/)で **Extended streaming history** を申請する（届くまで最大30日）。
    届いた zip を展開し、`kpop-tui --import-spotify-history <展開したフォルダ>` で取り込む。
 
-Spotify は 2026年7月から連携の有効期限を6か月にしたので、Last.fm 側で半年ごとに再接続が要る
-（Last.fm からメールで知らせが来る）。切れている間の再生は数えられない。
+Spotify は 2026年7月から連携の有効期限を6か月にしたので、ListenBrainz 側でも半年ごとに再接続が要るはず。
+切れている間の再生は数えられない。
 
 ## データベース
 
@@ -228,7 +237,7 @@ Spotify は 2026年7月から連携の有効期限を6か月にしたので、La
 スキーマは起動時に自動で作成・マイグレーションされる。
 
 再生ログは別ファイルの `plays.db`（`play_log` テーブル）に置く。全期間の履歴は大きく、
-終了時の SQL ダンプに毎回載ってしまうため。データダウンロードと Last.fm から作り直せるので、バックアップはしない。
+終了時の SQL ダンプに毎回載ってしまうため。データダウンロードと ListenBrainz から作り直せるので、バックアップはしない。
 
 ## CLI
 
@@ -241,7 +250,7 @@ kpop-tui --import-artist  <csv>   # artist_data
 kpop-tui --import-writer  <csv>   # writer_data
 kpop-tui --backfill-genius-ids    # 取り込み済みの作家に Genius artist ID を付け、同じ ID の名前を Aka に紐付ける
 kpop-tui --import-spotify-history <dir>  # Spotify のデータダウンロードを再生回数に取り込む（再実行しても重複しない）
-kpop-tui --sync-lastfm            # Last.fm の scrobble を取り込む（TUI 起動中は自動）
+kpop-tui --sync-listenbrainz      # ListenBrainz の再生を取り込む（TUI 起動中は自動）
 ```
 
 `--backfill-genius-ids` は、ID を記録するようになる前に取り込んだ曲のためのもの。

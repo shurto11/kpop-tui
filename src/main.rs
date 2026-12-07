@@ -72,14 +72,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Last.fm の scrobble を取り込む（TUI 起動中は自動で同期される）
-    if args.len() >= 2 && args[1] == "--sync-lastfm" {
-        let lastfm = config
-            .lastfm()
-            .ok_or_else(|| anyhow::anyhow!("[lastfm] user and api_key are not set in config.toml"))?;
-        let fetched = plays::fetch_lastfm(lastfm, play_db.last_lastfm_at()?)?;
-        let inserted = play_db.insert_lastfm(&fetched)?;
-        println!("Fetched {} scrobbles, {} new.", fetched.len(), inserted);
+    // ListenBrainz の再生を取り込む（TUI 起動中は自動で同期される）
+    if args.len() >= 2 && args[1] == "--sync-listenbrainz" {
+        let user = config
+            .listenbrainz_user()
+            .ok_or_else(|| anyhow::anyhow!("[listenbrainz] user is not set in config.toml"))?;
+        let update = plays::fetch_listenbrainz(user, None, play_db.last_listenbrainz_at()?)?
+            .expect("always fetches without a known count");
+        let inserted = play_db.insert_listenbrainz(&update.plays)?;
+        println!("Fetched {} listens ({} on ListenBrainz), {} new.", update.plays.len(), update.count, inserted);
         print_play_summary(&db, &play_db)?;
         return Ok(());
     }
@@ -279,14 +280,14 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
             }
         }
 
-        // Last.fm の同期（間隔が空いていれば開始し、終わっていれば取り込む）
-        app.maybe_start_lastfm_sync();
-        if let Some(rx) = app.lastfm_rx.take() {
+        // ListenBrainz の同期（間隔が空いていれば開始し、終わっていれば取り込む）
+        app.maybe_start_listenbrainz_sync();
+        if let Some(rx) = app.listenbrainz_rx.take() {
             match rx.try_recv() {
-                Ok(result) => app.finish_lastfm_sync(result),
-                Err(std::sync::mpsc::TryRecvError::Empty) => app.lastfm_rx = Some(rx),
+                Ok(result) => app.finish_listenbrainz_sync(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => app.listenbrainz_rx = Some(rx),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    app.finish_lastfm_sync(Err("Last.fm sync thread disconnected".to_string()));
+                    app.finish_listenbrainz_sync(Err("ListenBrainz sync thread disconnected".to_string()));
                 }
             }
         }

@@ -1841,9 +1841,9 @@ fn draw_track_table(frame: &mut Frame, app: &App, area: Rect) {
                 crate::tui::app::TrackFilter::Aoty => format!("TrackData [AOTY] ({})", app.tracks.len()),
                 crate::tui::app::TrackFilter::All => format!("TrackData ({})", app.tracks.len()),
             });
-        // Last.fm の同期に失敗しているときだけ出す
-        match &app.lastfm_error {
-            Some(e) => block.title(Line::from(format!(" Last.fm: {} ", e)).style(Style::default().fg(Color::Red))),
+        // ListenBrainz の同期に失敗しているときだけ出す
+        match &app.listenbrainz_error {
+            Some(e) => block.title(Line::from(format!(" ListenBrainz: {} ", e)).style(Style::default().fg(Color::Red))),
             None => block,
         }
     });

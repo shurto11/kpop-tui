@@ -210,15 +210,13 @@ pub struct Config {
     pub genius: GeniusConfig,
     pub database: DatabaseConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lastfm: Option<LastfmConfig>,
+    pub listenbrainz: Option<ListenBrainzConfig>,
 }
 
 impl Config {
-    /// Last.fm の設定。user と api_key が揃っているときだけ返す
-    pub fn lastfm(&self) -> Option<&LastfmConfig> {
-        self.lastfm
-            .as_ref()
-            .filter(|c| !c.user.is_empty() && !c.api_key.is_empty())
+    /// ListenBrainz のユーザー名。設定が無い・空なら None
+    pub fn listenbrainz_user(&self) -> Option<&str> {
+        self.listenbrainz.as_ref().map(|c| c.user.as_str()).filter(|u| !u.is_empty())
     }
 }
 
@@ -235,11 +233,10 @@ pub struct DatabaseConfig {
     pub path: String,
 }
 
-/// Last.fm（再生回数の同期）
+/// ListenBrainz（再生回数の同期）。公開 API なのでトークンは要らない
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LastfmConfig {
+pub struct ListenBrainzConfig {
     pub user: String,
-    pub api_key: String,
 }
 
 impl Default for Config {
@@ -249,7 +246,7 @@ impl Default for Config {
             database: DatabaseConfig {
                 path: "kpop.db".to_string(),
             },
-            lastfm: None,
+            listenbrainz: None,
         }
     }
 }

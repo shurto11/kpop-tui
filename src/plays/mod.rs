@@ -1,11 +1,14 @@
 //! 曲ごとの再生回数（ViewTrackData の Plays 列、SearchTrack の Plays 枠）。
 //!
-//! 過去分は Spotify のデータダウンロード（拡張ストリーミング再生履歴）、それ以降は Last.fm の
-//! scrobble から数える。両方に同じ再生が入る期間があるので、データダウンロードの最後の再生より
-//! 後の Last.fm だけを数える。
+//! 過去分は Spotify のデータダウンロード（拡張ストリーミング再生履歴）、それ以降は ListenBrainz
+//! （ListenBrainz の Spotify 連携と、YouTube を送る Chrome の Web Scrobbler）から数える。
+//! 2026-11 までは Last.fm の scrobble を取っていたが、2026-12 から API の読み取りが Pro 必須になったので
+//! 取り込みを止めた（取り込み済みの分はそのまま数える）。
+//! 取り込み元どうしで同じ再生が入る期間があるので、各取り込み元は前の取り込み元の最後の再生より
+//! 後だけを数える（SOURCES）。
 //!
 //! 生の再生ログは kpop.db ではなく plays.db に置く。全期間の履歴は大きく、終了時の SQL ダンプ
-//! （kpop-tui-data への push）に毎回載ってしまうため。データダウンロードと Last.fm から
+//! （kpop-tui-data への push）に毎回載ってしまうため。データダウンロードと ListenBrainz から
 //! 作り直せる派生データなので、バックアップはしない。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,30 +20,40 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::{params, Connection};
 
-use crate::models::{LastfmConfig, TrackData};
+use crate::models::TrackData;
 
 /// データダウンロードで1回と数える最短の再生時間。Spotify 自身が1再生と数えるのと同じ30秒
 const MIN_MS_PLAYED: i64 = 30_000;
 
 const SOURCE_SPOTIFY: &str = "spotify";
+/// 2026-11 までの分。もう取り込まない
 const SOURCE_LASTFM: &str = "lastfm";
+const SOURCE_LISTENBRAINZ: &str = "listenbrainz";
 
-const LASTFM_API: &str = "https://ws.audioscrobbler.com/2.0/";
-/// getRecentTracks の1ページの上限
-const LASTFM_PAGE_LIMIT: u32 = 200;
-/// Last.fm に連打しない
-const LASTFM_INTERVAL: Duration = Duration::from_millis(250);
+/// 取り込み元を古い順に。各取り込み元の再生は、これより前の取り込み元の最後の再生より後だけ数える
+/// （データダウンロードは後からまとめて取り込むので、その期間の scrobble と重なる）
+const SOURCES: [&str; 3] = [SOURCE_SPOTIFY, SOURCE_LASTFM, SOURCE_LISTENBRAINZ];
+
+const LISTENBRAINZ_API: &str = "https://api.listenbrainz.org/1/user";
+/// listens の1回の上限
+const LISTENBRAINZ_PAGE_LIMIT: usize = 1000;
+/// 取り込み済みの最新の再生から、これだけさかのぼって取り直す。Spotify 連携の再生は数時間遅れて
+/// 届くことがあり、その間に Web Scrobbler の新しい再生が先に届くと、時刻だけでは取りこぼすため。
+/// 取り直した分は UNIQUE で捨てる
+const LISTENBRAINZ_LOOKBACK_SECS: i64 = 24 * 60 * 60;
+/// ListenBrainz に連打しない
+const LISTENBRAINZ_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 再生1回分
 #[derive(Debug, Clone, PartialEq)]
 pub struct Play {
-    /// 再生を始めた時刻（UNIX秒）。Last.fm の scrobble 時刻に合わせて開始時刻で持つ
+    /// 再生を始めた時刻（UNIX秒）。scrobble の時刻に合わせて開始時刻で持つ
     pub played_at: i64,
     pub artist: String,
     pub track: String,
-    /// Spotify のトラックID。Last.fm 由来は名前しかないので None
+    /// Spotify のトラックID。Last.fm 由来と YouTube の scrobble は名前しかないので None
     pub spotify_id: Option<String>,
-    /// 聴いた時間（ミリ秒）。Last.fm 由来は None（scrobble された時点で1回）
+    /// 聴いた時間（ミリ秒）。scrobble は None（scrobble された時点で1回）
     pub ms_played: Option<i64>,
 }
 
@@ -81,9 +94,9 @@ impl PlayDb {
         self.insert(SOURCE_SPOTIFY, plays)
     }
 
-    /// Last.fm の scrobble を追加する。取り込み済みの再生は飛ばす。戻り値は新しく入った件数
-    pub fn insert_lastfm(&self, plays: &[Play]) -> Result<usize> {
-        self.insert(SOURCE_LASTFM, plays)
+    /// ListenBrainz の再生を追加する。取り込み済みの再生は飛ばす。戻り値は新しく入った件数
+    pub fn insert_listenbrainz(&self, plays: &[Play]) -> Result<usize> {
+        self.insert(SOURCE_LISTENBRAINZ, plays)
     }
 
     fn insert(&self, source: &str, plays: &[Play]) -> Result<usize> {
@@ -109,11 +122,11 @@ impl PlayDb {
         Ok(inserted)
     }
 
-    /// 取り込み済みの Last.fm の最新時刻。次の同期はここから取りに行く
-    pub fn last_lastfm_at(&self) -> Result<Option<i64>> {
+    /// 取り込み済みの ListenBrainz の最新時刻。次の同期はここを目安に取りに行く
+    pub fn last_listenbrainz_at(&self) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(played_at) FROM play_log WHERE source = ?1",
-            params![SOURCE_LASTFM],
+            params![SOURCE_LISTENBRAINZ],
             |row| row.get(0),
         )?)
     }
@@ -127,16 +140,15 @@ impl PlayDb {
     /// 突き合わせは play_counts と同じ（tracks は TrackData の全曲）
     pub fn monthly_plays(&self, tracks: &[TrackData], key: &TrackKey) -> Result<BTreeMap<String, i64>> {
         let groups = self.groups()?;
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT strftime('%Y-%m', played_at, 'unixepoch', 'localtime'), COUNT(*)
              FROM play_log
-             WHERE artist = ?4 AND track = ?5 AND spotify_id IS ?6
-               AND (ms_played IS NULL OR ms_played >= ?3)
-               AND (source = ?1
-                    OR (source = ?2 AND played_at > COALESCE(
-                           (SELECT MAX(played_at) FROM play_log WHERE source = ?1), -1)))
+             WHERE artist = ?2 AND track = ?3 AND spotify_id IS ?4
+               AND (ms_played IS NULL OR ms_played >= ?1)
+               AND {}
              GROUP BY 1",
-        )?;
+            counted_sources_sql()
+        ))?;
 
         let mut months = BTreeMap::new();
         for (g, keys) in groups.iter().zip(Matcher::new(tracks).resolve(&groups)) {
@@ -144,7 +156,7 @@ impl PlayDb {
                 continue;
             }
             let rows = stmt.query_map(
-                params![SOURCE_SPOTIFY, SOURCE_LASTFM, MIN_MS_PLAYED, g.artist, g.track, g.spotify_id],
+                params![MIN_MS_PLAYED, g.artist, g.track, g.spotify_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )?;
             for row in rows {
@@ -156,18 +168,17 @@ impl PlayDb {
     }
 
     /// 再生を (artist, track, spotify_id) ごとにまとめる。count は数える再生（Play::is_counted）の数。
-    /// Last.fm はデータダウンロードの最後の再生より後だけ（それ以前はデータダウンロードに入っている）
+    /// scrobble は前の取り込み元の最後の再生より後だけ（counted_sources_sql）
     fn groups(&self) -> Result<Vec<PlayGroup>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT artist, track, spotify_id,
-                    COUNT(CASE WHEN ms_played IS NULL OR ms_played >= ?3 THEN 1 END)
+                    COUNT(CASE WHEN ms_played IS NULL OR ms_played >= ?1 THEN 1 END)
              FROM play_log
-             WHERE source = ?1
-                OR (source = ?2 AND played_at > COALESCE(
-                       (SELECT MAX(played_at) FROM play_log WHERE source = ?1), -1))
+             WHERE {}
              GROUP BY artist, track, spotify_id",
-        )?;
-        let rows = stmt.query_map(params![SOURCE_SPOTIFY, SOURCE_LASTFM, MIN_MS_PLAYED], |row| {
+            counted_sources_sql()
+        ))?;
+        let rows = stmt.query_map(params![MIN_MS_PLAYED], |row| {
             Ok(PlayGroup {
                 artist: row.get(0)?,
                 track: row.get(1)?,
@@ -177,6 +188,26 @@ impl PlayDb {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+}
+
+/// 数える再生の条件（SOURCES）。各取り込み元は、それより前の取り込み元の最後の再生より後だけ
+fn counted_sources_sql() -> String {
+    let conds: Vec<String> = SOURCES
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            if i == 0 {
+                return format!("source = '{source}'");
+            }
+            let earlier: Vec<String> = SOURCES[..i].iter().map(|s| format!("'{s}'")).collect();
+            format!(
+                "(source = '{source}' AND played_at > COALESCE(
+                    (SELECT MAX(played_at) FROM play_log WHERE source IN ({})), -1))",
+                earlier.join(", ")
+            )
+        })
+        .collect();
+    format!("({})", conds.join(" OR "))
 }
 
 /// 同じ名前・IDの再生をまとめたもの
@@ -448,84 +479,111 @@ fn parse_history_row(row: &serde_json::Value) -> Option<Play> {
     })
 }
 
-// ========== Last.fm ==========
+// ========== ListenBrainz ==========
 
-/// Last.fm の scrobble を取る。from（UNIX秒）より後だけ、None なら全件
-pub fn fetch_lastfm(config: &LastfmConfig, from: Option<i64>) -> Result<Vec<Play>> {
+/// ListenBrainz から取った再生
+pub struct ListenBrainzUpdate {
+    /// ListenBrainz 側の再生の件数。次の同期で、変わっていなければ再生を取りに行かない
+    pub count: u64,
+    pub plays: Vec<Play>,
+}
+
+/// ListenBrainz の再生を取る。件数が known_count から変わっていなければ None（再生は取りに行かない）。
+/// 取るのは latest（取り込み済みの最新の再生）の少し前から。None なら全件
+pub fn fetch_listenbrainz(
+    user: &str,
+    known_count: Option<u64>,
+    latest: Option<i64>,
+) -> Result<Option<ListenBrainzUpdate>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent("kpop-tui")
         .build()?;
-
-    let mut out = Vec::new();
-    let mut page = 1;
-    loop {
-        let mut query = vec![
-            ("method", "user.getrecenttracks".to_string()),
-            ("user", config.user.clone()),
-            ("api_key", config.api_key.clone()),
-            ("format", "json".to_string()),
-            ("limit", LASTFM_PAGE_LIMIT.to_string()),
-            ("page", page.to_string()),
-        ];
-        if let Some(from) = from {
-            query.push(("from", from.to_string()));
-        }
-
-        // reqwest のエラーは URL（api_key 入り）を含むので外す
-        let body = client
-            .get(LASTFM_API)
-            .query(&query)
-            .send()
-            .and_then(|r| r.text())
-            .map_err(|e| anyhow::anyhow!("Network error: {}", e.without_url()))?;
-        let json: serde_json::Value =
-            serde_json::from_str(&body).context("Failed to parse Last.fm response")?;
-
-        let (plays, total_pages) = parse_recent_tracks(&json)?;
-        out.extend(plays);
-        if page >= total_pages {
-            break;
-        }
-        page += 1;
-        std::thread::sleep(LASTFM_INTERVAL);
-    }
-    Ok(out)
-}
-
-/// user.getRecentTracks の1ページを読む。戻り値は (scrobble, 総ページ数)
-fn parse_recent_tracks(json: &serde_json::Value) -> Result<(Vec<Play>, u32)> {
-    if let Some(code) = json.get("error") {
-        anyhow::bail!("Last.fm error {}: {}", code, json["message"].as_str().unwrap_or(""));
-    }
-    let recent = json.get("recenttracks").context("Unexpected Last.fm response")?;
-    let total_pages = recent["@attr"]["totalPages"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-
-    // 1件だけのときは配列ではなくオブジェクトで返ってくる
-    let tracks: Vec<&serde_json::Value> = match &recent["track"] {
-        serde_json::Value::Array(a) => a.iter().collect(),
-        v @ serde_json::Value::Object(_) => vec![v],
-        _ => Vec::new(),
+    // https://api.listenbrainz.org/1/user/<user>/<endpoint>（ユーザー名はエンコードされる）
+    let url = |endpoint: &str| -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(LISTENBRAINZ_API)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid ListenBrainz URL"))?
+            .push(user)
+            .push(endpoint);
+        Ok(url)
     };
 
-    let plays = tracks
-        .into_iter()
-        .filter_map(|t| {
-            // 再生中の曲は時刻が無い。聴き終わって scrobble されてから数える
-            let played_at = t["date"]["uts"].as_str()?.parse().ok()?;
-            Some(Play {
-                played_at,
-                artist: t["artist"]["#text"].as_str()?.to_string(),
-                track: t["name"].as_str()?.to_string(),
-                spotify_id: None,
-                ms_played: None,
-            })
-        })
-        .collect();
-    Ok((plays, total_pages))
+    // 毎回取り直すと重いので、件数（数十バイト）が変わったときだけ再生を取る。
+    // 遅れて届いた古い再生も件数には数えられる
+    let count = get_listenbrainz(&client, url("listen-count")?, &[])?["payload"]["count"]
+        .as_u64()
+        .context("Unexpected ListenBrainz response")?;
+    if known_count == Some(count) {
+        return Ok(None);
+    }
+
+    let mut min_ts = latest.map_or(0, |t| t - LISTENBRAINZ_LOOKBACK_SECS);
+    let mut plays = Vec::new();
+    loop {
+        // min_ts を付けると、それより後の再生が古いほうから count 件返る（並びは新しい順）
+        let json = get_listenbrainz(
+            &client,
+            url("listens")?,
+            &[("min_ts", min_ts.to_string()), ("count", LISTENBRAINZ_PAGE_LIMIT.to_string())],
+        )?;
+        let listens = json["payload"]["listens"].as_array().context("Unexpected ListenBrainz response")?;
+        plays.extend(listens.iter().filter_map(parse_listen));
+
+        let newest = listens.iter().filter_map(|l| l["listened_at"].as_i64()).max();
+        match newest {
+            Some(t) if listens.len() >= LISTENBRAINZ_PAGE_LIMIT => min_ts = t,
+            _ => break,
+        }
+        std::thread::sleep(LISTENBRAINZ_INTERVAL);
+    }
+    Ok(Some(ListenBrainzUpdate { count, plays }))
+}
+
+fn get_listenbrainz(
+    client: &reqwest::blocking::Client,
+    url: reqwest::Url,
+    query: &[(&str, String)],
+) -> Result<serde_json::Value> {
+    let resp = client
+        .get(url)
+        .query(query)
+        .send()
+        .map_err(|e| anyhow::anyhow!("Network error: {}", e.without_url()))?;
+    let status = resp.status();
+    let body = resp.text().map_err(|e| anyhow::anyhow!("Network error: {}", e.without_url()))?;
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .with_context(|| format!("Failed to parse ListenBrainz response (HTTP {})", status.as_u16()))?;
+    if !status.is_success() {
+        // 例: 404 {"code":404,"error":"Cannot find user: x"}
+        anyhow::bail!("ListenBrainz error {}: {}", status.as_u16(), json["error"].as_str().unwrap_or(""));
+    }
+    Ok(json)
+}
+
+/// listens の1件を Play に変換する
+fn parse_listen(listen: &serde_json::Value) -> Option<Play> {
+    let listened_at = listen["listened_at"].as_i64()?;
+    let meta = &listen["track_metadata"];
+    let info = &meta["additional_info"];
+
+    // ListenBrainz の Spotify 連携で入った再生の時刻は聴き終えた時刻。開始時刻に揃える
+    // （Web Scrobbler などの scrobble は開始時刻）
+    let from_spotify_import =
+        info["submission_client"] == "listenbrainz" && info["music_service"] == "spotify.com";
+    let played_at = match info["duration_ms"].as_i64() {
+        Some(ms) if from_spotify_import => listened_at - ms / 1000,
+        _ => listened_at,
+    };
+
+    Some(Play {
+        played_at,
+        artist: meta["artist_name"].as_str()?.to_string(),
+        track: meta["track_name"].as_str()?.to_string(),
+        // "https://open.spotify.com/track/<id>"
+        spotify_id: info["spotify_id"].as_str().and_then(spotify_track_id).map(|id| id.to_string()),
+        ms_played: None,
+    })
 }
 
 #[cfg(test)]
@@ -538,7 +596,7 @@ mod tests {
         t
     }
 
-    /// Last.fm の scrobble
+    /// Last.fm・ListenBrainz の scrobble
     fn scrobble(at: i64, artist: &str, title: &str) -> Play {
         Play { played_at: at, artist: artist.to_string(), track: title.to_string(), spotify_id: None, ms_played: None }
     }
@@ -631,21 +689,31 @@ mod tests {
     }
 
     #[test]
-    fn lastfm_counts_only_after_spotify_history() {
+    fn scrobbles_count_only_after_earlier_sources() {
         let db = PlayDb::open(":memory:").unwrap();
         let tracks = [track("NMIXX", "LOUD", Some("https://open.spotify.com/track/LOUD"))];
+        let count = |db: &PlayDb| db.play_counts(&tracks).unwrap()[&key("NMIXX", "LOUD")];
 
-        db.insert_lastfm(&[scrobble(50, "NMIXX", "LOUD"), scrobble(150, "NMIXX", "LOUD")]).unwrap();
+        db.insert(SOURCE_LASTFM, &[scrobble(50, "NMIXX", "LOUD"), scrobble(150, "NMIXX", "LOUD")]).unwrap();
         // データダウンロードが無いうちは Last.fm を全部数える
-        assert_eq!(db.play_counts(&tracks).unwrap()[&key("NMIXX", "LOUD")], 2);
+        assert_eq!(count(&db), 2);
 
         // 100 までデータダウンロードがあるなら、Last.fm は 150 の1回だけ
         db.insert_spotify(&[listen(10, "NMIXX", "LOUD", "LOUD", 200_000), listen(100, "NMIXX", "LOUD", "LOUD", 200_000)]).unwrap();
-        assert_eq!(db.play_counts(&tracks).unwrap()[&key("NMIXX", "LOUD")], 3);
+        assert_eq!(count(&db), 3);
+
+        // ListenBrainz は Last.fm の最後（150）より後だけ
+        db.insert_listenbrainz(&[scrobble(140, "NMIXX", "LOUD"), scrobble(160, "NMIXX", "LOUD")]).unwrap();
+        assert_eq!(count(&db), 4);
 
         // 同じ再生をもう一度入れても増えない
         assert_eq!(db.insert_spotify(&[listen(10, "NMIXX", "LOUD", "LOUD", 200_000)]).unwrap(), 0);
-        assert_eq!(db.last_lastfm_at().unwrap(), Some(150));
+        assert_eq!(db.insert_listenbrainz(&[scrobble(160, "NMIXX", "LOUD")]).unwrap(), 0);
+        assert_eq!(db.last_listenbrainz_at().unwrap(), Some(160));
+
+        // 後から 200 までのデータダウンロードを入れたら、それ以前の scrobble は数えない
+        db.insert_spotify(&[listen(200, "NMIXX", "LOUD", "LOUD", 200_000)]).unwrap();
+        assert_eq!(count(&db), 3);
     }
 
     #[test]
@@ -689,8 +757,8 @@ mod tests {
             listen(at(2026, 1), "NMIXX", "LOUD", "LOUD", 200_000),
         ])
         .unwrap();
-        // Last.fm は名前しか無いが、データダウンロードで覚えた名前で数える
-        db.insert_lastfm(&[scrobble(at(2026, 2), "IVE", "Super ICY (LEESEO Solo)")]).unwrap();
+        // scrobble は名前しか無いが、データダウンロードで覚えた名前で数える
+        db.insert_listenbrainz(&[scrobble(at(2026, 2), "IVE", "Super ICY (LEESEO Solo)")]).unwrap();
 
         assert_eq!(
             db.monthly_plays(&tracks, &key("LEESEO", "Super ICY")).unwrap(),
@@ -730,26 +798,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_lastfm_recent_tracks() {
-        let json = serde_json::json!({"recenttracks": {
-            "track": [
-                {"artist": {"#text": "ILLIT"}, "name": "Magnetic", "@attr": {"nowplaying": "true"}},
-                {"artist": {"#text": "NMIXX"}, "name": "LOUD", "date": {"uts": "1780315200", "#text": "1 Jun 2026, 12:00"}}
-            ],
-            "@attr": {"user": "u", "page": "1", "perPage": "200", "totalPages": "3", "total": "401"}
-        }});
-        let (plays, pages) = parse_recent_tracks(&json).unwrap();
-        assert_eq!(plays, vec![scrobble(1780315200, "NMIXX", "LOUD")]);
-        assert_eq!(pages, 3);
+    fn parses_listenbrainz_listens() {
+        // ListenBrainz の Spotify 連携で入った再生。時刻は聴き終えた時刻なので開始時刻に戻す
+        let spotify = serde_json::json!({
+            "listened_at": 1796634226,
+            "recording_msid": "225a3d5f-b844-475b-a99f-38b1aa7d3545",
+            "track_metadata": {
+                "artist_name": "ILLIT",
+                "track_name": "Pop",
+                "additional_info": {
+                    "duration_ms": 143875,
+                    "music_service": "spotify.com",
+                    "submission_client": "listenbrainz",
+                    "spotify_id": "https://open.spotify.com/track/0pMUFsi8eS2bEkIW0fePtI"
+                }
+            }
+        });
+        assert_eq!(
+            parse_listen(&spotify),
+            Some(Play { spotify_id: Some("0pMUFsi8eS2bEkIW0fePtI".into()), ..scrobble(1796634226 - 143, "ILLIT", "Pop") })
+        );
 
-        // 1件だけのときはオブジェクト
-        let single = serde_json::json!({"recenttracks": {
-            "track": {"artist": {"#text": "NMIXX"}, "name": "LOUD", "date": {"uts": "1780315200"}},
-            "@attr": {"totalPages": "1"}
-        }});
-        assert_eq!(parse_recent_tracks(&single).unwrap().0.len(), 1);
+        // Web Scrobbler（YouTube）。時刻は開始時刻で、ID は無い
+        let youtube = serde_json::json!({
+            "listened_at": 1796634226,
+            "track_metadata": {
+                "artist_name": "NMIXX",
+                "track_name": "Blue Valentine",
+                "additional_info": {"duration_ms": 186000, "submission_client": "Web Scrobbler"}
+            }
+        });
+        assert_eq!(parse_listen(&youtube), Some(scrobble(1796634226, "NMIXX", "Blue Valentine")));
 
-        let err = serde_json::json!({"error": 10, "message": "Invalid API key"});
-        assert!(parse_recent_tracks(&err).unwrap_err().to_string().contains("Invalid API key"));
+        let broken = serde_json::json!({"listened_at": 1796634226, "track_metadata": {"track_name": "x"}});
+        assert_eq!(parse_listen(&broken), None);
     }
 }

@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::db::Database;
 use crate::models::{ArtistData, BpmTrackInfo, Config, ScrapedSongInfo, TrackData, CreditData, WriterData};
-use crate::plays::{Play, PlayDb, TrackKey};
+use crate::plays::{ListenBrainzUpdate, PlayDb, TrackKey};
 
-/// Last.fm を見に行く間隔。scrobble は曲を聴き終わってから届くので、この程度で十分追いつく
-const LASTFM_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// ListenBrainz を見に行く間隔。再生は曲を聴き終わってから届くので、この程度で十分追いつく
+/// （毎回は件数だけを見て、増えていたときだけ再生を取る）
+const LISTENBRAINZ_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 操作モード
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,10 +225,12 @@ pub struct App {
     pub play_counts: HashMap<TrackKey, i64>,
     /// SearchTrackのPlays枠: 表示曲の月ごとの再生回数（"YYYY-MM" → 回数）
     pub track_monthly_plays: BTreeMap<String, i64>,
-    pub lastfm_rx: Option<mpsc::Receiver<Result<Vec<Play>, String>>>,
-    pub lastfm_next_sync: Option<Instant>,
+    pub listenbrainz_rx: Option<mpsc::Receiver<Result<Option<ListenBrainzUpdate>, String>>>,
+    pub listenbrainz_next_sync: Option<Instant>,
+    /// 取り込み済みの ListenBrainz 側の再生の件数。変わっていなければ再生を取りに行かない
+    pub listenbrainz_count: Option<u64>,
     /// 直近の同期の失敗。ViewTrackDataのタイトルに出す
-    pub lastfm_error: Option<String>,
+    pub listenbrainz_error: Option<String>,
 }
 
 /// AutoAdd: 各行のGenius確認状態
@@ -587,9 +590,10 @@ impl App {
             plays,
             play_counts: HashMap::new(),
             track_monthly_plays: BTreeMap::new(),
-            lastfm_rx: None,
-            lastfm_next_sync: None,
-            lastfm_error: None,
+            listenbrainz_rx: None,
+            listenbrainz_next_sync: None,
+            listenbrainz_count: None,
+            listenbrainz_error: None,
         };
         app.load_screen_data();
         app
@@ -625,32 +629,41 @@ impl App {
         self.track_monthly_plays = self.plays.monthly_plays(&tracks, &key).unwrap_or_default();
     }
 
-    /// Last.fmの同期をバックグラウンドで始める。
+    /// ListenBrainzの同期をバックグラウンドで始める。
     /// 設定が無い・同期中・前回から間がないときは何もしない
-    pub fn maybe_start_lastfm_sync(&mut self) {
-        let Some(lastfm) = self.config.lastfm().cloned() else {
+    pub fn maybe_start_listenbrainz_sync(&mut self) {
+        let Some(user) = self.config.listenbrainz_user().map(|u| u.to_string()) else {
             return;
         };
-        if self.lastfm_rx.is_some() || self.lastfm_next_sync.is_some_and(|t| Instant::now() < t) {
+        if self.listenbrainz_rx.is_some() || self.listenbrainz_next_sync.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        self.lastfm_next_sync = Some(Instant::now() + LASTFM_SYNC_INTERVAL);
+        self.listenbrainz_next_sync = Some(Instant::now() + LISTENBRAINZ_SYNC_INTERVAL);
 
-        let from = self.plays.last_lastfm_at().ok().flatten();
+        let known_count = self.listenbrainz_count;
+        let latest = self.plays.last_listenbrainz_at().ok().flatten();
         let (tx, rx) = mpsc::channel();
-        self.lastfm_rx = Some(rx);
+        self.listenbrainz_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = crate::plays::fetch_lastfm(&lastfm, from).map_err(|e| e.to_string());
+            let result = crate::plays::fetch_listenbrainz(&user, known_count, latest).map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
     }
 
-    /// Last.fmの同期結果を取り込む
-    pub fn finish_lastfm_sync(&mut self, result: Result<Vec<Play>, String>) {
-        let inserted = result.and_then(|plays| self.plays.insert_lastfm(&plays).map_err(|e| e.to_string()));
+    /// ListenBrainzの同期結果を取り込む
+    pub fn finish_listenbrainz_sync(&mut self, result: Result<Option<ListenBrainzUpdate>, String>) {
+        let inserted = result.and_then(|update| match update {
+            // 件数が変わっていない
+            None => Ok(0),
+            Some(update) => {
+                let n = self.plays.insert_listenbrainz(&update.plays).map_err(|e| e.to_string())?;
+                self.listenbrainz_count = Some(update.count);
+                Ok(n)
+            }
+        });
         match inserted {
             Ok(n) => {
-                self.lastfm_error = None;
+                self.listenbrainz_error = None;
                 // 他の画面にいる間は数え直さない（ViewTrackData・SearchTrackに入るときに数える）
                 if n > 0 {
                     match self.screen {
@@ -660,7 +673,7 @@ impl App {
                     }
                 }
             }
-            Err(e) => self.lastfm_error = Some(e),
+            Err(e) => self.listenbrainz_error = Some(e),
         }
     }
 
