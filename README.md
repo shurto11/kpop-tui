@@ -130,6 +130,8 @@ Spotify のジャケット（ASCII アート）を表示する。該当曲がな
 
 - **WriterSearch** — Role 別の曲数と作家内での順位、SOTY / AOTY の曲数、年別の曲数、
   WriterData、関わった曲のリストを表示する。
+  Statistics の `plays` 行は関わった曲の再生回数の合計とその順位（Ranking > Writer と同じ）で、
+  曲のリストにも曲ごとの再生回数を出す。
 - **TrackSearch** — Artist → Track を補完付きで選び、Role ごとの作家とその曲数、TrackData を表示する。
   MainMenu と同じ Around-The-Day Drops と、その曲の再生回数（Plays）も並べる。
 
@@ -198,7 +200,7 @@ Search > TrackSearch の Plays 枠には、その曲の年ごとの再生回数�
 （最初に再生した月から今月まで。枠に入りきらない古い年・月は切る）。多い月3つは棒の下に回数も書く。
 3つの元データを足し合わせる。
 
-Ranking > Writer の再生回数は、作家ごとに関わった曲の再生回数を足したもの。
+Ranking > Writer の再生回数は、作家ごとに関わった曲の再生回数を足したもの（Search > WriterSearch の `plays` 行も同じ）。
 
 | 期間 | 元データ | 取り込み |
 | --- | --- | --- |

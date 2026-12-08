@@ -1968,7 +1968,7 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(11), // WriterData + Statistics + Yearly
+            Constraint::Length(11), // WriterData + Statistics（8行）+ Yearly
             Constraint::Min(0),    // 曲リスト
         ])
         .split(area);
@@ -2030,7 +2030,7 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
         .style(Style::default().add_modifier(Modifier::BOLD))
         .height(1);
 
-    let stats_rows: Vec<Row> = role_rows.iter().map(|(role, count)| {
+    let mut stats_rows: Vec<Row> = role_rows.iter().map(|(role, count)| {
         let rank = rank_map.get(role).copied().unwrap_or(0);
         Row::new(vec![
             Cell::from(role.to_string()).style(Style::default().fg(role_color(role))),
@@ -2038,6 +2038,16 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
             Cell::from(if *count > 0 { rank.to_string() } else { "-".to_string() }),
         ])
     }).collect();
+    // 関わった曲の再生回数の合計と、その順位（Ranking > Writer の全Roleと同じ）
+    let (plays, plays_rank) = match &app.search_writer_rank {
+        Some(w) if w.plays > 0 => (w.plays.to_string(), w.plays_rank.to_string()),
+        _ => ("0".to_string(), "-".to_string()),
+    };
+    stats_rows.push(Row::new(vec![
+        Cell::from("plays").style(Style::default().fg(Color::Cyan)),
+        Cell::from(plays),
+        Cell::from(plays_rank),
+    ]));
 
     let stats_table = Table::new(
         stats_rows,
@@ -2084,7 +2094,7 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
         app.list_offset = app.list_index - app.visible_rows + 1;
     }
 
-    let header = Row::new(vec!["Artist", "Track", "Role", "Date"])
+    let header = Row::new(vec!["Artist", "Track", "Role", "Date", "Plays"])
         .style(Style::default().add_modifier(Modifier::BOLD))
         .height(1);
 
@@ -2104,11 +2114,17 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 Cell::from(song.track.clone())
             };
+            let plays = app
+                .play_counts
+                .get(&(song.artist.clone(), song.track.clone()))
+                .map(|n| n.to_string())
+                .unwrap_or_default();
             Row::new(vec![
                 Cell::from(song.artist.clone()),
                 track_cell,
                 Cell::from(role_str.clone()).style(Style::default().fg(role_color(&role_str))),
                 Cell::from(song.date.clone().unwrap_or_default()),
+                Cell::from(plays),
             ])
             .style(style)
         })
@@ -2117,10 +2133,11 @@ fn draw_writer_result(frame: &mut Frame, app: &mut App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
+            Constraint::Percentage(24),
+            Constraint::Percentage(34),
+            Constraint::Percentage(16),
+            Constraint::Percentage(16),
+            Constraint::Percentage(10),
         ],
     )
     .header(header)

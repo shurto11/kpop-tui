@@ -116,6 +116,8 @@ pub struct App {
     pub writer_total_count: i64,
     pub search_writer_data: Option<WriterData>,
     pub writer_ranks: Vec<(String, i64)>,
+    /// SearchWriterResultの作家の再生回数と順位（Statisticsのplays行）。曲が1つも無ければNone
+    pub search_writer_rank: Option<WriterRank>,
     pub writer_data_names: std::collections::HashSet<String>,
 
     // View内検索
@@ -546,6 +548,7 @@ impl App {
             writer_total_count: 0,
             search_writer_data: None,
             writer_ranks: Vec::new(),
+            search_writer_rank: None,
             writer_data_names: std::collections::HashSet::new(),
             search_query: String::new(),
             search_match_indices: Vec::new(),
@@ -657,6 +660,19 @@ impl App {
         }
     }
 
+    /// SearchWriterResultのplays行と曲リストのPlays列を数え直す
+    pub fn refresh_writer_result_plays(&mut self) {
+        let Screen::SearchWriterResult { name } = &self.screen else {
+            return;
+        };
+        let primary = self.db.get_primary_name(name).unwrap_or_else(|_| name.clone());
+        self.refresh_play_counts();
+        let credits = self.db.get_writer_credits().unwrap_or_default();
+        self.search_writer_rank = rank_writers(&credits, &self.play_counts, None, RankBy::Plays)
+            .into_iter()
+            .find(|w| w.name == primary);
+    }
+
     /// RankingWriterのRoleの絞り込み。Noneなら全Role
     pub fn ranking_role(&self) -> Option<&'static str> {
         self.ranking_role.checked_sub(1).map(|i| ROLES[i])
@@ -720,6 +736,7 @@ impl App {
                     match self.screen {
                         Screen::ViewTrackData => self.refresh_play_counts(),
                         Screen::SearchTrackResult { .. } => self.refresh_track_plays(),
+                        Screen::SearchWriterResult { .. } => self.refresh_writer_result_plays(),
                         _ => {}
                     }
                 }
@@ -1315,6 +1332,7 @@ impl App {
                 self.writer_total_count = self.db.get_writer_total_count(name).unwrap_or(0);
                 self.search_writer_data = self.db.get_writer(name).unwrap_or(None);
                 self.writer_ranks = self.db.get_writer_ranks(name).unwrap_or_default();
+                self.refresh_writer_result_plays();
             }
             Screen::Quiz => {
                 // 初回のみ問題をロード（QuizResult→Quiz遷移時はリロードしない）
