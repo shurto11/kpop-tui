@@ -9,6 +9,7 @@ use unicode_width::UnicodeWidthChar;
 
 use chrono::{Datelike, Local, NaiveDate};
 use crate::tui::app::{App, AutoAddBpmStatus, AutoAddPhase, AutoAddRow, AutoAddStatus, Mode, Screen, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
+use crate::ranking::{RankBy, WriterRank, ROLES};
 
 /// AOTY/SOTY用の金色
 const GOLD: Color = Color::Rgb(255, 215, 0);
@@ -150,6 +151,8 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Screen::ViewTrackData => "View > TrackData",
         Screen::ViewArtistData => "View > ArtistData",
         Screen::ViewWriterData => "View > WriterData",
+        Screen::RankingMenu => "Ranking",
+        Screen::RankingWriter => "Ranking > Writer",
         Screen::Quiz => {
             let q = app.quiz_current + 1;
             let total = app.quiz_questions.len();
@@ -209,7 +212,7 @@ fn draw_header_with_song(frame: &mut Frame, app: &App, artist: &str, track: &str
 /// メインエリア
 fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
     match &app.screen {
-        Screen::MainMenu | Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu => {
+        Screen::MainMenu | Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu | Screen::RankingMenu => {
             draw_main_menu(frame, app, area);
         }
         Screen::InputCreditData | Screen::InputArtistData | Screen::InputWriterData => {
@@ -248,6 +251,9 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Screen::ViewWriterData => {
             draw_writer_table(frame, app, area);
+        }
+        Screen::RankingWriter => {
+            draw_writer_ranking(frame, app, area);
         }
         Screen::ViewTrackData => {
             draw_track_table(frame, app, area);
@@ -334,7 +340,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 Screen::MainMenu => {
                     "j/k: Move  l/Enter: Select  c: Play  x: Pause  Q/^C: Quit"
                 }
-                Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu => {
+                Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu | Screen::RankingMenu => {
                     "j/k: Move  l/Enter: Select  h/Esc: Back  q: Menu  Q/^C: Quit"
                 }
                 Screen::InputCreditData | Screen::InputArtistData
@@ -378,6 +384,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 Screen::ViewWriterData => {
                     "j/k: Move  l: Songs  e: Edit  /: Search  h: Back  q: Menu  Q/^C: Quit"
+                }
+                Screen::RankingWriter => {
+                    "j/k: Move  Tab: Songs/Plays  r/R: Role  l/Enter: Writer  c: Play Top Track  /: Search  h: Back  q: Menu"
                 }
                 Screen::SearchWriterResult { .. } => {
                     "j/k: Move  l: Detail  e: Edit Writer  c: Play  /: Search  h: Back  q: Menu  Q/^C: Quit"
@@ -1740,6 +1749,109 @@ fn draw_writer_table(frame: &mut Frame, app: &App, area: Rect) {
         Block::default()
             .borders(Borders::ALL)
             .title(format!("Writers ({})", app.writers.len())),
+    );
+
+    frame.render_widget(table, area);
+}
+
+/// Ranking > Writer: 作家を曲数か再生回数の多い順に並べたテーブル。
+/// 並べている方の列見出しを黄色にし、枠の右上に今の並べ方とRoleの絞り込みを出す
+fn draw_writer_ranking(frame: &mut Frame, app: &App, area: Rect) {
+    let by_plays = app.ranking_by == RankBy::Plays;
+    let active = Style::default().fg(Color::Yellow);
+    let (songs_header, plays_header) = if by_plays {
+        (Cell::from("Songs"), Cell::from("Plays ▼").style(active))
+    } else {
+        (Cell::from("Songs ▼").style(active), Cell::from("Plays"))
+    };
+    // もう一方で並べたときの順位（曲数のわりによく聴いている作家などが分かる）
+    let other_rank_header = if by_plays { "Songs #" } else { "Plays #" };
+    let header = Row::new(vec![
+        Cell::from("#"),
+        Cell::from("Writer"),
+        songs_header,
+        plays_header,
+        Cell::from(other_rank_header),
+        Cell::from("Top Track"),
+        Cell::from("Top Plays"),
+    ])
+    .style(Style::default().add_modifier(Modifier::BOLD))
+    .height(1);
+
+    let end = (app.list_offset + app.visible_rows).min(app.writer_ranking.len());
+    let visible = &app.writer_ranking[app.list_offset..end];
+
+    // 再生回数の順位は、1回も再生していなければ出さない
+    let plays_rank = |w: &WriterRank| if w.plays > 0 { w.plays_rank.to_string() } else { "-".to_string() };
+    let rows: Vec<Row> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let actual_index = app.list_offset + i;
+            let (rank, other_rank) = if by_plays {
+                (plays_rank(w), w.songs_rank.to_string())
+            } else {
+                (w.songs_rank.to_string(), plays_rank(w))
+            };
+            // SearchTrackのCreditsと同じく、WriterDataを登録した作家は白
+            let name_style = if app.writer_data_names.contains(&w.name) {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default()
+            };
+            let (top_track, top_plays) = match &w.top {
+                Some(((artist, track), n)) => (format!("{} - {}", artist, track), n.to_string()),
+                None => (String::new(), String::new()),
+            };
+            Row::new(vec![
+                Cell::from(rank),
+                Cell::from(w.name.clone()).style(name_style),
+                Cell::from(w.songs.to_string()),
+                Cell::from(w.plays.to_string()),
+                Cell::from(other_rank),
+                Cell::from(top_track),
+                Cell::from(top_plays),
+            ])
+            .style(row_style(app, actual_index))
+        })
+        .collect();
+
+    // 枠の右上: 並べ方（Tab）とRoleの絞り込み（r/R）。選んでいるものを黄色にする
+    let choice = |label: &str, selected: bool| {
+        if selected {
+            Span::styled(format!(" {} ", label), active.add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(format!(" {} ", label), Style::default().fg(Color::DarkGray))
+        }
+    };
+    let mut switches = vec![
+        Span::raw(" "),
+        choice("Songs", !by_plays),
+        choice("Plays", by_plays),
+        Span::raw(" │ "),
+        choice("All", app.ranking_role().is_none()),
+    ];
+    switches.extend(ROLES.iter().map(|role| choice(role, app.ranking_role() == Some(*role))));
+    switches.push(Span::raw(" "));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(5),      // #
+            Constraint::Percentage(24), // Writer
+            Constraint::Length(8),      // Songs
+            Constraint::Length(8),      // Plays
+            Constraint::Length(8),      // 他方の順位
+            Constraint::Fill(1),        // Top Track
+            Constraint::Length(10),     // Top Plays
+        ],
+    )
+    .header(header)
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!("Writers ({})", app.writer_ranking.len()))
+            .title(Line::from(switches).right_aligned()),
     );
 
     frame.render_widget(table, area);

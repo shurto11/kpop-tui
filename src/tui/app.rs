@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::db::Database;
 use crate::models::{ArtistData, BpmTrackInfo, Config, ScrapedSongInfo, TrackData, CreditData, WriterData};
 use crate::plays::{ListenBrainzUpdate, PlayDb, TrackKey};
+use crate::ranking::{rank_writers, RankBy, WriterCredit, WriterRank, ROLES};
 
 /// ListenBrainz を見に行く間隔。再生は曲を聴き終わってから届くので、この程度で十分追いつく
 /// （毎回は件数だけを見て、増えていたときだけ再生を取る）
@@ -46,6 +47,9 @@ pub enum Screen {
     ViewTrackData,
     ViewArtistData,
     ViewWriterData,
+    // Ranking
+    RankingMenu,
+    RankingWriter,
     // Quiz
     Quiz,
     QuizResult,
@@ -226,6 +230,14 @@ pub struct App {
     /// play_countsを数えたときの再生ログとTrackDataの状態（play_counts_key）。
     /// 数えるのに0.3秒ほどかかるので、変わっていなければ数え直さない
     play_counts_key: Option<u64>,
+    /// RankingWriter: 曲数・再生回数のどちらで並べるか。画面を出ても残す
+    pub ranking_by: RankBy,
+    /// RankingWriter: Roleの絞り込み。0は全Role、1以降はROLES[i - 1]。画面を出ても残す
+    pub ranking_role: usize,
+    /// RankingWriter: ranking_by・ranking_roleで並べた作家
+    pub writer_ranking: Vec<WriterRank>,
+    /// RankingWriter: 全作家の関わった曲。並べ替えるたびにDBを引かないよう、画面に入るときに読んでおく
+    writer_credits: Vec<WriterCredit>,
     /// SearchTrackのPlays枠: 表示曲の月ごとの再生回数（"YYYY-MM" → 回数）
     pub track_monthly_plays: BTreeMap<String, i64>,
     pub listenbrainz_rx: Option<mpsc::Receiver<Result<Option<ListenBrainzUpdate>, String>>>,
@@ -489,6 +501,10 @@ impl App {
                 screen: Screen::ViewMenu,
             },
             MenuItem {
+                label: "Ranking".to_string(),
+                screen: Screen::RankingMenu,
+            },
+            MenuItem {
                 label: "Quiz".to_string(),
                 screen: Screen::Quiz,
             },
@@ -593,6 +609,10 @@ impl App {
             plays,
             play_counts: HashMap::new(),
             play_counts_key: None,
+            ranking_by: RankBy::Songs,
+            ranking_role: 0,
+            writer_ranking: Vec::new(),
+            writer_credits: Vec::new(),
             track_monthly_plays: BTreeMap::new(),
             listenbrainz_rx: None,
             listenbrainz_next_sync: None,
@@ -635,6 +655,18 @@ impl App {
                 self.play_counts_key = None;
             }
         }
+    }
+
+    /// RankingWriterのRoleの絞り込み。Noneなら全Role
+    pub fn ranking_role(&self) -> Option<&'static str> {
+        self.ranking_role.checked_sub(1).map(|i| ROLES[i])
+    }
+
+    /// RankingWriterの一覧をranking_by・ranking_roleで並べ直し、先頭に戻る（ViewTrackDataの並べ替えと同じ）
+    pub fn rerank_writers(&mut self) {
+        self.writer_ranking = rank_writers(&self.writer_credits, &self.play_counts, self.ranking_role(), self.ranking_by);
+        self.list_index = 0;
+        self.list_offset = 0;
     }
 
     /// SearchTrackのPlays枠を数え直す
@@ -682,7 +714,8 @@ impl App {
         match inserted {
             Ok(n) => {
                 self.listenbrainz_error = None;
-                // 他の画面にいる間は数え直さない（ViewTrackData・SearchTrackに入るときに数える）
+                // 他の画面にいる間は数え直さない（ViewTrackData・SearchTrackなどに入るときに数える）。
+                // RankingWriterは数え直すと並びが変わってカーソルの下の作家が入れ替わるので、入り直すまでそのまま
                 if n > 0 {
                     match self.screen {
                         Screen::ViewTrackData => self.refresh_play_counts(),
@@ -939,6 +972,10 @@ impl App {
                     screen: Screen::ViewMenu,
                 },
                 MenuItem {
+                    label: "Ranking".to_string(),
+                    screen: Screen::RankingMenu,
+                },
+                MenuItem {
                     label: "Quiz".to_string(),
                     screen: Screen::Quiz,
                 },
@@ -1001,6 +1038,10 @@ impl App {
                     screen: Screen::ViewWriterData,
                 },
             ],
+            Screen::RankingMenu => vec![MenuItem {
+                label: "Writer".to_string(),
+                screen: Screen::RankingWriter,
+            }],
             _ => Vec::new(),
         };
     }
@@ -1077,7 +1118,7 @@ impl App {
                     }
                 }
             }
-            Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu => {
+            Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu | Screen::RankingMenu => {
                 // Today's Dropsデータを復元（SearchTrackResultで上書きされている場合）
                 if !self.home_artist.is_empty() {
                     let artist = self.home_artist.clone();
@@ -1165,6 +1206,21 @@ impl App {
             }
             Screen::ViewWriterData => {
                 self.writers = self.db.get_writers().unwrap_or_default();
+            }
+            Screen::RankingWriter => {
+                self.refresh_play_counts();
+                self.writer_credits = self.db.get_writer_credits().unwrap_or_default();
+                // 作家はprimary nameで並ぶので、WriterDataの名前もprimaryに揃えて白くする
+                self.writer_data_names = self
+                    .db
+                    .get_writer_data_names()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|name| self.db.get_primary_name(&name).unwrap_or(name))
+                    .collect();
+                // カーソルはgo_to（先頭）・go_back（元の位置）が決めるので、ここでは動かさない
+                self.writer_ranking =
+                    rank_writers(&self.writer_credits, &self.play_counts, self.ranking_role(), self.ranking_by);
             }
             Screen::InputCreditData => {
                 self.form_fields = vec![
@@ -1354,6 +1410,7 @@ impl App {
             Screen::ViewTrackData => self.tracks.len(),
             Screen::ViewArtistData => self.artists.len(),
             Screen::ViewWriterData => self.writers.len(),
+            Screen::RankingWriter => self.writer_ranking.len(),
             Screen::InputWriterAka => self.aka_pairs.len(),
             Screen::InputAutoAdd => self.auto_add_rows.len(),
             Screen::SearchWriterResult { .. } | Screen::SearchTrackResult { .. } => {

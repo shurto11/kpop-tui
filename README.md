@@ -84,6 +84,8 @@ MainMenu ─ Today's Drops
 │   ├── TrackData    全件 / SOTY / AOTY、列ごとに並べ替え可（再生回数付き）
 │   ├── ArtistData   Label 順（並べ替え可）
 │   └── WriterData
+├── Ranking
+│   └── Writer       作家を曲数 / 再生回数で並べる（Role で絞り込み可）
 └── Quiz             10 問のイントロ当て
 ```
 
@@ -131,6 +133,14 @@ Spotify のジャケット（ASCII アート）を表示する。該当曲がな
 - **TrackSearch** — Artist → Track を補完付きで選び、Role ごとの作家とその曲数、TrackData を表示する。
   MainMenu と同じ Around-The-Day Drops と、その曲の再生回数（Plays）も並べる。
 
+### Ranking
+
+- **Writer** — 作家を、関わった曲数か、その曲の再生回数の合計の多い順に並べる（`Tab` で切り替え）。
+  `r` / `R` で Role（lyricist / composer / arranger / writer）を絞り込むと、その Role で関わった曲だけを数える。
+  WriterAka で紐付けた名前は合算し、順位は WriterSearch の Statistics と同じ数え方（同数は同順位）。
+  並べていない方の順位も出すので、曲数のわりによく聴いている作家などが分かる。
+  いちばん再生した曲（Top Track）も並べる。WriterData を登録した作家は白で出す。
+
 ### Quiz
 
 Spotify URL のある曲からランダムに10問出題し、自動で再生する。
@@ -174,6 +184,7 @@ Artist → Track を補完から選んで答える。`p` でパス。
 | TrackData | `h`/`l` 列を移動、`s` 選択中の列で並べ替え（押すたびに昇順 ⇄ 降順）、`S` / `A` SOTY / AOTY で絞り込み（並べ替えはそのまま）、`y` Album 列なら AOTY・Track 列なら SOTY を切り替え、`Enter` 詳細、`e` 編集 |
 | ArtistData | `v` ビジュアルモード（`j`/`k` で並べ替え、`d` 削除）、`e` 編集、`u` / `Ctrl+r` 元に戻す / やり直す |
 | WriterData | `l` 曲一覧、`e` 編集 |
+| Ranking > Writer | `Tab` 曲数 ⇄ 再生回数、`r` / `R` Role の絞り込み（全 Role → lyricist → composer → arranger → writer）、`l` / `Enter` 作家へ、`c` その作家のいちばん再生した曲を再生 |
 | WriterSearch 結果 | `l` 曲の詳細、`e` WriterData を編集 |
 | WriterAka | `Space` 紐付けの切り替え、`d` ペアを一覧から外す |
 | Quiz | `i` 回答入力、`p` パス |
@@ -186,6 +197,8 @@ View > TrackData の Plays 列に、曲ごとの再生回数を出す。
 Search > TrackSearch の Plays 枠には、その曲の年ごとの再生回数を横棒で、月ごとの再生回数を縦棒で出す
 （最初に再生した月から今月まで。枠に入りきらない古い年・月は切る）。多い月3つは棒の下に回数も書く。
 3つの元データを足し合わせる。
+
+Ranking > Writer の再生回数は、作家ごとに関わった曲の再生回数を足したもの。
 
 | 期間 | 元データ | 取り込み |
 | --- | --- | --- |

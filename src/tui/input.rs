@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::models::{ArtistData, BpmTrackInfo, Credit, CreditData, ScrapedSongInfo, TrackData, WriterData, parse_genres, genres_to_string};
 use crate::scraper::{fetch_genius, make_url, search_songbpm};
+use crate::ranking::ROLES;
 use crate::tui::app::{App, AutoAddBpmStatus, AutoAddMsg, AutoAddPhase, AutoAddRow, AutoAddStatus, FormField, Mode, Screen, TrackFilter, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
 
 /// キー入力を処理
@@ -71,6 +72,11 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
 
     // ViewTrackData: h/lで列を移動、sで並べ替え、yでAOTY/SOTY、S/Aで絞り込み
     if matches!(app.screen, Screen::ViewTrackData) && handle_track_table_key(app, key) {
+        return;
+    }
+
+    // RankingWriter: Tabで曲数⇄再生回数、r/RでRoleの絞り込み
+    if matches!(app.screen, Screen::RankingWriter) && handle_writer_ranking_key(app, key) {
         return;
     }
 
@@ -765,6 +771,16 @@ fn execute_search(app: &mut App) {
                 }
             }
         }
+        Screen::RankingWriter => {
+            for (i, w) in app.writer_ranking.iter().enumerate() {
+                let top = w.top.as_ref().map(|((artist, track), _)| (artist.as_str(), track.as_str()));
+                if w.name.to_lowercase().contains(q)
+                    || top.is_some_and(|(a, t)| a.to_lowercase().contains(q) || t.to_lowercase().contains(q))
+                {
+                    app.search_match_indices.push(i);
+                }
+            }
+        }
         Screen::SearchWriterResult { .. } | Screen::SearchTrackResult { .. } => {
             for (i, c) in app.search_results.iter().enumerate() {
                 if c.artist.to_lowercase().contains(q)
@@ -936,6 +952,24 @@ fn handle_track_table_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         _ => return false,
+    }
+    true
+}
+
+/// RankingWriter: Tabで曲数⇄再生回数、r/RでRoleの絞り込み（全Role → lyricist → … → writer）を切り替える。
+/// 処理したらtrue
+fn handle_writer_ranking_key(app: &mut App, key: KeyEvent) -> bool {
+    let choices = ROLES.len() + 1;
+    match key.code {
+        KeyCode::Tab | KeyCode::BackTab => app.ranking_by = app.ranking_by.toggled(),
+        KeyCode::Char('r') => app.ranking_role = (app.ranking_role + 1) % choices,
+        KeyCode::Char('R') => app.ranking_role = (app.ranking_role + choices - 1) % choices,
+        _ => return false,
+    }
+    app.rerank_writers();
+    // 並びが変わったので検索の一致位置を取り直す
+    if !app.search_query.is_empty() {
+        execute_search(app);
     }
     true
 }
@@ -1456,7 +1490,7 @@ fn move_up(app: &mut App) {
 fn is_menu_screen(screen: &Screen) -> bool {
     matches!(
         screen,
-        Screen::MainMenu | Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu
+        Screen::MainMenu | Screen::InputMenu | Screen::SearchMenu | Screen::ViewMenu | Screen::RankingMenu
     )
 }
 
@@ -1515,6 +1549,10 @@ fn handle_enter_insert_or_select(app: &mut App) {
     } else if matches!(app.screen, Screen::ViewWriterData) && !app.writers.is_empty() {
         // ViewWriterData: SearchWriterResultに遷移
         let name = app.writers[app.list_index].name.clone();
+        app.go_to(Screen::SearchWriterResult { name });
+    } else if matches!(app.screen, Screen::RankingWriter) && !app.writer_ranking.is_empty() {
+        // RankingWriter: SearchWriterResultに遷移
+        let name = app.writer_ranking[app.list_index].name.clone();
         app.go_to(Screen::SearchWriterResult { name });
     } else if matches!(app.screen, Screen::SearchTrackResult { .. }) && !app.search_results.is_empty() {
         // SearchTrackResult: 選択したCreditのnameでSearchWriterResultに遷移
@@ -1584,6 +1622,12 @@ fn handle_select(app: &mut App) {
             Screen::ViewWriterData => {
                 if !app.writers.is_empty() {
                     let name = app.writers[app.list_index].name.clone();
+                    app.go_to(Screen::SearchWriterResult { name });
+                }
+            }
+            Screen::RankingWriter => {
+                if !app.writer_ranking.is_empty() {
+                    let name = app.writer_ranking[app.list_index].name.clone();
                     app.go_to(Screen::SearchWriterResult { name });
                 }
             }
@@ -2161,6 +2205,13 @@ fn handle_open_spotify(app: &mut App) {
         // Quiz: 現在の問題のSpotify URL
         app.quiz_questions.get(app.quiz_current)
             .map(|(_, _, url)| url.clone())
+            .filter(|s| !s.is_empty())
+    } else if matches!(app.screen, Screen::RankingWriter) {
+        // RankingWriter: カーソル位置の作家のいちばん再生した曲
+        app.writer_ranking.get(app.list_index)
+            .and_then(|w| w.top.as_ref())
+            .and_then(|((artist, track), _)| app.db.get_song_add(artist, track).ok().flatten())
+            .and_then(|td| td.spotify)
             .filter(|s| !s.is_empty())
     } else if matches!(app.screen, Screen::SearchWriterResult { .. }) {
         // SearchWriterResult: カーソル位置の曲のSpotify URLをtrack_dataから取得

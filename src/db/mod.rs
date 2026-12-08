@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::models::{ArtistData, TrackData, CreditData, WriterData, parse_genres, genres_to_string};
+use crate::ranking::WriterCredit;
 
 pub struct Database {
     conn: Connection,
@@ -1495,6 +1496,25 @@ impl Database {
         )?;
         ranks.push(("AOTY".to_string(), aoty_rank));
         Ok(ranks)
+    }
+
+    /// 全作家の関わった曲を Role ごとに返す。作家名は WriterAka で primary に揃える（Ranking > Writer 用）
+    pub fn get_writer_credits(&self) -> Result<Vec<WriterCredit>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT COALESCE(wa.primary_name, c.name), c.role, c.artist, c.track
+             FROM credit_data c
+             LEFT JOIN writer_aka wa ON c.name = wa.alias_name
+             WHERE c.name IS NOT NULL AND c.name != '' AND c.role IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WriterCredit {
+                writer: row.get(0)?,
+                role: row.get(1)?,
+                artist: row.get(2)?,
+                track: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// Writerの年別曲数
