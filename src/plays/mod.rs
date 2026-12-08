@@ -131,6 +131,15 @@ impl PlayDb {
         )?)
     }
 
+    /// 再生ログの状態（件数と最後の rowid）。再生が増えると変わるので、数え直しが要るかの判定に使う
+    pub fn version(&self) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM play_log",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     /// TrackData の (artist, track) ごとの再生回数。再生の無い曲は入らない
     pub fn play_counts(&self, tracks: &[TrackData]) -> Result<HashMap<TrackKey, i64>> {
         Ok(Matcher::new(tracks).count(&self.groups()?))

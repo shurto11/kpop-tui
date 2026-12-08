@@ -223,6 +223,9 @@ pub struct App {
     // 再生回数（ViewTrackDataのPlays列）
     pub plays: PlayDb,
     pub play_counts: HashMap<TrackKey, i64>,
+    /// play_countsを数えたときの再生ログとTrackDataの状態（play_counts_key）。
+    /// 数えるのに0.3秒ほどかかるので、変わっていなければ数え直さない
+    play_counts_key: Option<u64>,
     /// SearchTrackのPlays枠: 表示曲の月ごとの再生回数（"YYYY-MM" → 回数）
     pub track_monthly_plays: BTreeMap<String, i64>,
     pub listenbrainz_rx: Option<mpsc::Receiver<Result<Option<ListenBrainzUpdate>, String>>>,
@@ -589,6 +592,7 @@ impl App {
             quiz_last_actual: String::new(),
             plays,
             play_counts: HashMap::new(),
+            play_counts_key: None,
             track_monthly_plays: BTreeMap::new(),
             listenbrainz_rx: None,
             listenbrainz_next_sync: None,
@@ -613,10 +617,24 @@ impl App {
         };
     }
 
-    /// ViewTrackDataのPlays列を数え直す
+    /// 曲ごとの再生回数（ViewTrackDataのPlays列など）を数え直す。
+    /// 再生ログもTrackDataも前回から変わっていなければ前回の結果を使う
     pub fn refresh_play_counts(&mut self) {
         let tracks = self.db.get_all_track_data().unwrap_or_default();
-        self.play_counts = self.plays.play_counts(&tracks).unwrap_or_default();
+        let key = self.plays.version().ok().map(|v| play_counts_key(v, &tracks));
+        if key.is_some() && key == self.play_counts_key {
+            return;
+        }
+        match self.plays.play_counts(&tracks) {
+            Ok(counts) => {
+                self.play_counts = counts;
+                self.play_counts_key = key;
+            }
+            Err(_) => {
+                self.play_counts = HashMap::new();
+                self.play_counts_key = None;
+            }
+        }
     }
 
     /// SearchTrackのPlays枠を数え直す
@@ -1363,6 +1381,18 @@ impl App {
         self.message = None;
         self.error = None;
     }
+}
+
+/// 再生回数の数え直しが要るかの判定用。再生ログの状態（PlayDb::version）と、
+/// 再生との突き合わせに使うTrackDataの項目（artist, track, spotify）から作る
+fn play_counts_key(plays_version: (i64, i64), tracks: &[TrackData]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    plays_version.hash(&mut h);
+    for t in tracks {
+        (&t.artist, &t.track, &t.spotify).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// TrackDataをTRACK_COLUMNS[column]の値で並べ替える。
