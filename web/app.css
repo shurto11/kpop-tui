@@ -110,6 +110,13 @@ main {
 @media (min-width: 900px) {
   .grid-3 { grid-template-columns: 240px 1fr 1fr; }
   .grid-2 { grid-template-columns: 1fr 1fr; }
+  /* 曲検索: Art | TrackData | Drops の下に Plays を横いっぱいに */
+  .grid-4 { grid-template-columns: 240px 1fr 1fr; }
+  .grid-4 > .plays-panel { grid-column: 1 / -1; }
+}
+@media (min-width: 1200px) {
+  .grid-4 { grid-template-columns: 240px 1fr 1fr 1.2fr; }
+  .grid-4 > .plays-panel { grid-column: auto; }
 }
 
 .muted { color: var(--fg-dim); }
@@ -309,7 +316,12 @@ td {
 }
 
 tbody tr:hover { background: var(--bg-hover); }
-td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* 並べ替えできる列の見出し。並べ替え中の列は TUI の黄色の代わりにアクセント色 */
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--fg); }
+th.sorted { color: var(--accent); }
 td.nowrap, th.nowrap { white-space: nowrap; }
 
 /* 画面が狭いときは優先度の低い列を隠す */
@@ -343,6 +355,39 @@ td.known, td.known .link-row { font-weight: 700; }
   border-radius: 3px 3px 0 0;
 }
 .bars .bar-label { font-size: 11px; color: var(--fg-faint); }
+
+/* Statistics の plays 行（TUIの Cyan） */
+.stat-plays { color: var(--accent); }
+
+/* ========== Plays（曲検索） ========== */
+
+/* いちばん多い回数（TUIの黄色の太字） */
+.plays .top { color: var(--gold); font-weight: 700; }
+
+/* 年ごとの横棒 */
+.hbars {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 3px 8px;
+  align-items: center;
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+.hbar-label { color: var(--fg-faint); }
+.hbar-track { height: 10px; }
+.hbar { height: 100%; background: var(--accent); border-radius: 0 3px 3px 0; }
+.hbar-val { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* 月ごとの縦棒（右端が今月） */
+.mbars { display: flex; align-items: flex-end; height: 72px; border-bottom: 1px solid var(--border); }
+.mbar { flex: 1 1 0; min-width: 0; background: var(--accent); border-radius: 1px 1px 0 0; }
+
+/* 棒の下の回数（多い月3つ）と目盛り（年） */
+.mlabels { position: relative; height: 18px; font-size: 11px; line-height: 18px; }
+.mlabels span { position: absolute; top: 0; white-space: nowrap; }
+.mlabels.axis { color: var(--fg-faint); }
+
+.chips .chip-sep { align-self: center; color: var(--fg-faint); }
 
 /* ========== ツールバー ========== */
 

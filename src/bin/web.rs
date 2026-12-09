@@ -6,9 +6,10 @@
 //!
 //! config.toml に `[web] token` があれば DB の正を持つサーバーとして動く（dynabook）。
 //! kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（/api/sync/*）を受け付け、
-//! ListenBrainz の再生も取り込む。token が無ければ kpop.db を読み取り専用で開くだけ。
+//! ListenBrainz の再生も取り込む。token が無ければ kpop.db を読み取り専用で開くだけ
+//! （plays.db があれば再生回数も読み取り専用で出す）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use kpop_tui::db::Database;
 use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, WriterData};
-use kpop_tui::plays::PlayDb;
+use kpop_tui::plays::{PlayDb, TrackKey};
+use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::sync::{self, Op, OpResponse, PlaysPage};
 
 /// ListenBrainz を見に行く間隔（TUI がやっていたのと同じ）
@@ -49,6 +51,11 @@ struct AppState {
     /// Spotify oEmbed のサムネイルURLキャッシュ。
     /// 失敗（None）も一定時間は覚えておき、ネットワーク断のときに毎回待たされないようにする。
     art_cache: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// 再生ログ。DB の正を持つときは必ずある。読み取り専用のときは plays.db があれば開く
+    plays: Option<Mutex<PlayDb>>,
+    /// 曲ごとの再生回数と、数えたときの PlayDb::counts_key。
+    /// 数えるのに0.3秒ほどかかるので、再生ログも TrackData も変わっていなければ使い回す（TUI と同じ）
+    play_counts: Mutex<Option<(u64, PlayCounts)>>,
     /// DB の正を持つとき（[web] token があるとき）だけ
     sync: Option<SyncState>,
 }
@@ -57,7 +64,6 @@ struct AppState {
 struct SyncState {
     /// /api/sync/* に要る Bearer token
     token: String,
-    plays: Mutex<PlayDb>,
     /// ListenBrainz の同期が失敗していれば、その内容（TUI に見せる）
     listenbrainz_error: Arc<Mutex<Option<String>>>,
     /// 写しの一時ファイル名を重ねないための番号
@@ -65,6 +71,9 @@ struct SyncState {
 }
 
 type Shared = Arc<AppState>;
+
+/// 曲ごとの再生回数（PlayDb::play_counts）。キャッシュから配るので Arc で包む
+type PlayCounts = Arc<HashMap<TrackKey, i64>>;
 
 /// anyhow::Error を 500 JSON に変換するラッパー
 struct AppError(anyhow::Error);
@@ -117,6 +126,24 @@ struct SongDetail {
     /// 今日リリースの曲が無く、最新曲にフォールバックした場合 true
     is_random_fallback: bool,
     found: bool,
+    /// 月ごとの再生回数（"YYYY-MM" → 回数）。曲検索だけ（TUI の SearchTrack の Plays 枠）。Home では null
+    monthly_plays: Option<BTreeMap<String, i64>>,
+}
+
+/// TrackData に再生回数を足したもの（View > TrackData の Plays 列）
+#[derive(Serialize)]
+struct TrackRow {
+    #[serde(flatten)]
+    track: TrackData,
+    plays: i64,
+}
+
+/// CreditData に再生回数を足したもの（Writer検索結果の曲リストの Plays 列）
+#[derive(Serialize)]
+struct CreditRow {
+    #[serde(flatten)]
+    credit: CreditData,
+    plays: i64,
 }
 
 #[derive(Serialize)]
@@ -142,8 +169,29 @@ struct WriterResult {
     writer_data: Option<WriterData>,
     stats: Vec<StatRow>,
     yearly: Vec<YearCount>,
-    songs: Vec<CreditData>,
+    songs: Vec<CreditRow>,
     found: bool,
+}
+
+/// Ranking > Writer の1行（ranking::WriterRank）
+#[derive(Serialize)]
+struct RankingRow {
+    name: String,
+    songs: usize,
+    songs_rank: usize,
+    plays: i64,
+    plays_rank: usize,
+    /// いちばん再生した曲。1回も再生していなければ null
+    top: Option<TopTrack>,
+    /// WriterData に登録済み（WriterAka の primary name で比べる）
+    known: bool,
+}
+
+#[derive(Serialize)]
+struct TopTrack {
+    artist: String,
+    track: String,
+    plays: i64,
 }
 
 // ========== クエリ型 ==========
@@ -181,6 +229,16 @@ struct UrlQuery {
     url: String,
 }
 
+#[derive(Deserialize)]
+struct RankingQuery {
+    /// "songs"（既定）か "plays"
+    #[serde(default)]
+    by: String,
+    /// ranking::ROLES のどれか。空・それ以外なら全 Role
+    #[serde(default)]
+    role: String,
+}
+
 // ========== main ==========
 
 #[tokio::main]
@@ -189,24 +247,24 @@ async fn main() -> Result<()> {
     let config = load_config(&data_dir)?;
     let db_path = data_dir.join(&config.database.path);
 
-    let (db, sync) = match config.web_token() {
+    let plays_path = data_dir.join("plays.db");
+    let (db, plays, sync) = match config.web_token() {
         // DB の正を持つ。スキーマのマイグレーションもここで走る
         Some(token) => {
             let db = Database::open(&db_path)
                 .with_context(|| format!("Failed to open {}", db_path.display()))?;
-            let plays_path = data_dir.join("plays.db");
             let listenbrainz_error = Arc::new(Mutex::new(None));
             match config.listenbrainz_user() {
                 Some(user) => spawn_listenbrainz_sync(user.to_string(), plays_path.clone(), listenbrainz_error.clone()),
                 None => println!("  [listenbrainz] user が無いので、再生は取り込まない"),
             }
+            let plays = PlayDb::open(&plays_path)?;
             let sync = SyncState {
                 token: token.to_string(),
-                plays: Mutex::new(PlayDb::open(&plays_path)?),
                 listenbrainz_error,
                 snapshot_seq: AtomicU64::new(0),
             };
-            (db, Some(sync))
+            (db, Some(plays), Some(sync))
         }
         None => {
             if !db_path.exists() {
@@ -214,7 +272,14 @@ async fn main() -> Result<()> {
             }
             let db = Database::open_readonly(&db_path)
                 .with_context(|| format!("Failed to open {}", db_path.display()))?;
-            (db, None)
+            // 再生ログは無くても動く（再生回数が出ないだけ）
+            let plays = if plays_path.exists() {
+                Some(PlayDb::open_readonly(&plays_path)?)
+            } else {
+                println!("  {} が無いので、再生回数は出さない", plays_path.display());
+                None
+            };
+            (db, plays, None)
         }
     };
     let serves_sync = sync.is_some();
@@ -222,6 +287,8 @@ async fn main() -> Result<()> {
     let state: Shared = Arc::new(AppState {
         db: Mutex::new(db),
         art_cache: Mutex::new(HashMap::new()),
+        plays: plays.map(Mutex::new),
+        play_counts: Mutex::new(None),
         sync,
     });
 
@@ -241,6 +308,7 @@ async fn main() -> Result<()> {
         .route("/api/suggest/writers", get(api_suggest_writers))
         .route("/api/suggest/artists", get(api_suggest_artists))
         .route("/api/suggest/tracks", get(api_suggest_tracks))
+        .route("/api/ranking/writers", get(api_ranking_writers))
         .route("/api/art", get(api_art))
         .route(sync::PATH_OP, post(api_sync_op))
         .route(sync::PATH_STATE, get(api_sync_state))
@@ -320,17 +388,27 @@ async fn api_view_credits(State(st): State<Shared>) -> ApiResult<Vec<CreditData>
     Ok(Json(db.get_songs_sorted()?))
 }
 
+/// TrackData（全件・SOTY・AOTY）と曲ごとの再生回数。
+/// SOTY・AOTY は全件から絞り込むだけなので、並びは全件と同じ（TUI の ViewTrackData と同じ）
 async fn api_view_tracks(
     State(st): State<Shared>,
     Query(q): Query<FilterQuery>,
-) -> ApiResult<Vec<TrackData>> {
-    let db = st.db.lock().unwrap();
-    let tracks = match q.filter.as_str() {
-        "soty" => db.get_soty()?,
-        "aoty" => db.get_aoty()?,
-        _ => db.get_all_track_data()?,
-    };
-    Ok(Json(tracks))
+) -> ApiResult<Vec<TrackRow>> {
+    let tracks = st.db.lock().unwrap().get_all_track_data()?;
+    let counts = play_counts(&st, &tracks)?;
+    let rows = tracks
+        .into_iter()
+        .filter(|t| match q.filter.as_str() {
+            "soty" => t.is_soty,
+            "aoty" => t.is_aoty,
+            _ => true,
+        })
+        .map(|t| TrackRow {
+            plays: plays_of(&counts, &t.artist, &t.track),
+            track: t,
+        })
+        .collect();
+    Ok(Json(rows))
 }
 
 async fn api_view_artists(State(st): State<Shared>) -> ApiResult<Vec<ArtistData>> {
@@ -371,7 +449,8 @@ async fn api_home(State(st): State<Shared>) -> ApiResult<SongDetail> {
         return Ok(Json(empty_detail(String::new(), String::new())));
     };
 
-    let mut detail = build_song_detail(&st, &artist, &track).await?;
+    // TUI の MainMenu と同じく、Home には Plays 枠を出さない
+    let mut detail = build_song_detail(&st, &artist, &track, false).await?;
     detail.is_random_fallback = is_fallback;
     Ok(Json(detail))
 }
@@ -385,14 +464,13 @@ async fn api_search_track(
     if q.artist.is_empty() || q.track.is_empty() {
         return Ok(Json(empty_detail(q.artist, q.track)));
     }
-    Ok(Json(build_song_detail(&st, &q.artist, &q.track).await?))
+    Ok(Json(build_song_detail(&st, &q.artist, &q.track, true).await?))
 }
 
 async fn api_search_writer(
     State(st): State<Shared>,
     Query(q): Query<NameQuery>,
 ) -> ApiResult<WriterResult> {
-    let db = st.db.lock().unwrap();
     let query = q.name.clone();
 
     if query.is_empty() {
@@ -408,6 +486,7 @@ async fn api_search_writer(
         }));
     }
 
+    let db = st.db.lock().unwrap();
     let primary = db.get_primary_name(&query)?;
     let aliases = db.get_aliases_for_writer(&primary).unwrap_or_default();
     let songs = db.search_songs_by_writer(&query)?;
@@ -419,8 +498,22 @@ async fn api_search_writer(
     let total = db.get_writer_total_count(&query)?;
     let aoty = db.get_writer_aoty_count(&query)?;
     let soty = db.get_writer_soty_count(&query)?;
+    let yearly: Vec<YearCount> = db
+        .get_writer_yearly_stats(&query)?
+        .into_iter()
+        .map(|(year, count)| YearCount { year, count })
+        .collect();
+    let tracks = db.get_all_track_data()?;
+    let credits = db.get_writer_credits()?;
+    drop(db);
 
-    let stats = vec![
+    // 関わった曲の再生回数の合計と、その順位（Ranking > Writer の全 Role と同じ）
+    let counts = play_counts(&st, &tracks)?;
+    let plays: Option<WriterRank> = rank_writers(&credits, &counts, None, RankBy::Plays)
+        .into_iter()
+        .find(|w| w.name == primary);
+
+    let mut stats = vec![
         stat_row("lyricist", role_counts.get("lyricist").copied().unwrap_or(0), &ranks),
         stat_row("composer", role_counts.get("composer").copied().unwrap_or(0), &ranks),
         stat_row("arranger", role_counts.get("arranger").copied().unwrap_or(0), &ranks),
@@ -429,14 +522,20 @@ async fn api_search_writer(
         stat_row("AOTY", aoty, &ranks),
         stat_row("SOTY", soty, &ranks),
     ];
-
-    let yearly: Vec<YearCount> = db
-        .get_writer_yearly_stats(&query)?
-        .into_iter()
-        .map(|(year, count)| YearCount { year, count })
-        .collect();
+    stats.push(StatRow {
+        role: "plays".to_string(),
+        count: plays.as_ref().map_or(0, |w| w.plays),
+        rank: plays.as_ref().map_or(0, |w| w.plays_rank as i64),
+    });
 
     let found = !songs.is_empty() || writer_data.is_some();
+    let songs = songs
+        .into_iter()
+        .map(|c| CreditRow {
+            plays: plays_of(&counts, &c.artist, &c.track),
+            credit: c,
+        })
+        .collect();
 
     Ok(Json(WriterResult {
         query,
@@ -456,6 +555,71 @@ fn stat_row(role: &str, count: i64, ranks: &HashMap<String, i64>) -> StatRow {
         count,
         rank: ranks.get(role).copied().unwrap_or(0),
     }
+}
+
+// ========== Ranking ==========
+
+/// Ranking > Writer: 作家を曲数か再生回数の多い順に（TUI の RankingWriter と同じ）
+async fn api_ranking_writers(
+    State(st): State<Shared>,
+    Query(q): Query<RankingQuery>,
+) -> ApiResult<Vec<RankingRow>> {
+    let by = if q.by == "plays" { RankBy::Plays } else { RankBy::Songs };
+    let role = ROLES.iter().copied().find(|r| *r == q.role);
+
+    let (tracks, credits, known) = {
+        let db = st.db.lock().unwrap();
+        // 作家は primary name で並ぶので、WriterData の名前も primary に揃える
+        let known: HashSet<String> = db
+            .get_writer_data_names()?
+            .into_iter()
+            .map(|name| db.get_primary_name(&name).unwrap_or(name))
+            .collect();
+        (db.get_all_track_data()?, db.get_writer_credits()?, known)
+    };
+    let counts = play_counts(&st, &tracks)?;
+
+    let rows = rank_writers(&credits, &counts, role, by)
+        .into_iter()
+        .map(|w| RankingRow {
+            known: known.contains(&w.name),
+            top: w.top.map(|((artist, track), plays)| TopTrack { artist, track, plays }),
+            name: w.name,
+            songs: w.songs,
+            songs_rank: w.songs_rank,
+            plays: w.plays,
+            plays_rank: w.plays_rank,
+        })
+        .collect();
+    Ok(Json(rows))
+}
+
+// ========== 再生回数 ==========
+
+/// 曲ごとの再生回数。tracks は TrackData の全曲（再生との突き合わせに使う）。
+/// 再生ログが無ければ空。再生ログも TrackData も前回から変わっていなければ前回の結果を使う
+fn play_counts(st: &AppState, tracks: &[TrackData]) -> Result<PlayCounts> {
+    let Some(plays) = st.plays.as_ref() else {
+        return Ok(Arc::default());
+    };
+    // 数えている間は plays を握ったままにして、同時に来た要求に二重に数えさせない
+    let plays = plays.lock().unwrap();
+    let key = plays.counts_key(tracks)?;
+    if let Some((cached_key, counts)) = st.play_counts.lock().unwrap().as_ref() {
+        if *cached_key == key {
+            return Ok(counts.clone());
+        }
+    }
+    let counts = Arc::new(plays.play_counts(tracks)?);
+    *st.play_counts.lock().unwrap() = Some((key, counts.clone()));
+    Ok(counts)
+}
+
+fn plays_of(counts: &HashMap<TrackKey, i64>, artist: &str, track: &str) -> i64 {
+    counts
+        .get(&(artist.to_string(), track.to_string()))
+        .copied()
+        .unwrap_or(0)
 }
 
 // ========== 補完 ==========
@@ -553,12 +717,14 @@ fn empty_detail(artist: String, track: String) -> SongDetail {
         art_url: None,
         is_random_fallback: false,
         found: false,
+        monthly_plays: None,
     }
 }
 
-async fn build_song_detail(st: &Shared, artist: &str, track: &str) -> Result<SongDetail> {
+/// with_plays なら月ごとの再生回数（Plays 枠）も数える
+async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: bool) -> Result<SongDetail> {
     // DBロックはこのブロック内で閉じる（await をまたがせない）
-    let (credits, track_data, artist_label, around_day, known_writers) = {
+    let (credits, track_data, artist_label, around_day, known_writers, all_tracks) = {
         let db = st.db.lock().unwrap();
         let credits = db.search_song(artist, track)?;
         let track_data = db.get_song_add(artist, track).unwrap_or(None);
@@ -573,8 +739,19 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str) -> Result<Son
             .collect::<HashSet<String>>()
             .into_iter()
             .collect();
+        let all_tracks = if with_plays { Some(db.get_all_track_data()?) } else { None };
 
-        (credits, track_data, artist_label, around_day, known_writers)
+        (credits, track_data, artist_label, around_day, known_writers, all_tracks)
+    };
+
+    // 突き合わせは再生回数と同じ（TrackData の全曲を渡す）。再生ログが無ければ空
+    let monthly_plays = match (all_tracks, st.plays.as_ref()) {
+        (Some(tracks), Some(plays)) => {
+            let key = (artist.to_string(), track.to_string());
+            Some(plays.lock().unwrap().monthly_plays(&tracks, &key)?)
+        }
+        (Some(_), None) => Some(BTreeMap::new()),
+        (None, _) => None,
     };
 
     let art_url = match track_data.as_ref().and_then(|t| t.spotify.as_deref()) {
@@ -595,6 +772,7 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str) -> Result<Son
         art_url,
         is_random_fallback: false,
         found,
+        monthly_plays,
     })
 }
 
@@ -680,7 +858,7 @@ async fn api_sync_state(State(st): State<Shared>, headers: HeaderMap) -> Respons
     };
     let result = (|| -> Result<sync::State> {
         let rev = st.db.lock().unwrap().rev()?;
-        let (_, plays_max_rowid) = sync.plays.lock().unwrap().version()?;
+        let (_, plays_max_rowid) = sync_plays(&st)?.version()?;
         let listenbrainz_error = sync.listenbrainz_error.lock().unwrap().clone();
         Ok(sync::State { rev, plays_max_rowid, listenbrainz_error })
     })();
@@ -729,12 +907,11 @@ struct PlaysQuery {
 
 /// 再生ログのうち rowid が after より後の行
 async fn api_sync_plays(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<PlaysQuery>) -> Response {
-    let sync = match authorize(&st, &headers) {
-        Ok(sync) => sync,
-        Err(denied) => return denied,
-    };
-    let plays = sync.plays.lock().unwrap();
+    if let Err(denied) = authorize(&st, &headers) {
+        return denied;
+    }
     let result = (|| -> Result<PlaysPage> {
+        let plays = sync_plays(&st)?;
         Ok(PlaysPage {
             upto_count: plays.count_upto(q.after)?,
             rows: plays.rows_after(q.after, q.limit.clamp(1, 50_000))?,
@@ -744,6 +921,12 @@ async fn api_sync_plays(State(st): State<Shared>, headers: HeaderMap, Query(q): 
         Ok(page) => Json(page).into_response(),
         Err(e) => AppError(e).into_response(),
     }
+}
+
+/// 同期で使う再生ログ。DB の正を持つときは必ず開いている
+fn sync_plays(st: &AppState) -> Result<std::sync::MutexGuard<'_, PlayDb>> {
+    let plays = st.plays.as_ref().context("plays.db is not open")?;
+    Ok(plays.lock().unwrap())
 }
 
 /// ListenBrainz の再生を1分ごとに取り込む（TUI を閉じている間も）

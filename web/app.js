@@ -87,6 +87,16 @@ function fmtGenres(genres) {
   return genres && genres.length ? genres.map((g) => `#${g}`).join(' ') : '';
 }
 
+/** 再生回数。0回は空欄（TUIと同じ） */
+function fmtPlays(n) {
+  return n ? String(n) : '';
+}
+
+/** 年の下2桁（2024 → '24） */
+function shortYear(y) {
+  return `'${String(y % 100).padStart(2, '0')}`;
+}
+
 function calcAge(birth) {
   const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(birth || '');
   if (!m) return null;
@@ -126,13 +136,10 @@ const CHUNK = 120;
 function dataTable(cols, rows, cellsOf, textOf) {
   const wrap = el('div', { class: 'table-wrap' });
   const tbody = el('tbody');
-  const table = el(
-    'table',
-    null,
-    el('thead', null, el('tr', null, cols.map((c) => el('th', { class: c.cls || '', text: c.label })))),
-    tbody
-  );
+  const ths = cols.map((c) => el('th', { class: c.cls || '', text: c.label }));
+  const table = el('table', null, el('thead', null, el('tr', null, ths)), tbody);
   wrap.append(table);
+  wrap.ths = ths;
 
   const state = { rows, shown: 0 };
   const sentinel = el('div');
@@ -176,22 +183,75 @@ function dataTable(cols, rows, cellsOf, textOf) {
   return wrap;
 }
 
-/** 絞り込み入力 + テーブル をまとめたビュー */
+/* 並べ替えキー（TUIの TrackSortKey と同じ）: 数値 < 文字列。空欄(null)は昇順・降順どちらでも末尾 */
+const sortNum = (v) => ({ k: 0, v });
+const sortText = (s) => (s ? { k: 1, v: String(s).toLowerCase() } : null);
+
+function compareSortKeys(a, b, desc) {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  const c = a.k !== b.k ? a.k - b.k : a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
+  return desc ? -c : c;
+}
+
+/** 同じ値どうしは渡された並びのまま（Array.prototype.sort は安定） */
+function sortRows(rows, keyOf, desc) {
+  return rows
+    .map((r) => [keyOf(r), r])
+    .sort((x, y) => compareSortKeys(x[0], y[0], desc))
+    .map(([, r]) => r);
+}
+
+/**
+ * 絞り込み入力 + テーブル をまとめたビュー
+ * sort: { keys: [(row) => key | null を列ごとに。null の列は並べ替えない], state: {col, desc} | null }
+ *       見出しを押すとその列で昇順、もう一度押すと降順（TUIの s と同じ）。state は呼び出し側が持ち続ける
+ */
 function filterableTable(opts) {
-  const { title, cols, rows, cellsOf, textOf, chips } = opts;
+  const { title, cols, rows: baseRows, cellsOf, textOf, chips, sort } = opts;
+  let rows = baseRows;
   const countEl = el('span', { class: 'count', text: `(${rows.length})` });
   const table = dataTable(cols, rows, cellsOf, textOf);
+
+  const applyFilter = () => {
+    const q = input.value.trim().toLowerCase();
+    const filtered = q ? rows.filter((r) => textOf(r).toLowerCase().includes(q)) : rows;
+    table.setRows(filtered);
+    countEl.textContent = `(${filtered.length}${q ? ` / ${rows.length}` : ''})`;
+  };
 
   const input = el('input', {
     type: 'search',
     placeholder: 'filter…',
-    oninput: () => {
-      const q = input.value.trim().toLowerCase();
-      const filtered = q ? rows.filter((r) => textOf(r).toLowerCase().includes(q)) : rows;
-      table.setRows(filtered);
-      countEl.textContent = `(${filtered.length}${q ? ` / ${rows.length}` : ''})`;
-    },
+    oninput: applyFilter,
   });
+
+  if (sort) {
+    const applySort = () => {
+      const st = sort.state;
+      rows = st ? sortRows(baseRows, sort.keys[st.col], st.desc) : baseRows;
+      table.ths.forEach((th, i) => {
+        const on = st && st.col === i;
+        th.textContent = on ? `${cols[i].label} ${st.desc ? '▼' : '▲'}` : cols[i].label;
+        th.classList.toggle('sorted', !!on);
+      });
+    };
+    table.ths.forEach((th, i) => {
+      if (!sort.keys[i]) return;
+      th.classList.add('sortable');
+      th.addEventListener('click', () => {
+        const st = sort.state;
+        const desc = !!(st && st.col === i && !st.desc);
+        sort.state = { col: i, desc };
+        if (sort.onChange) sort.onChange(sort.state);
+        applySort();
+        applyFilter();
+      });
+    });
+    applySort();
+    if (sort.state) table.setRows(rows);
+  }
 
   const toolbar = el('div', { class: 'toolbar' }, input, chips || null);
   const head = el('h2', { text: title });
@@ -290,6 +350,118 @@ function creditsPanel(d) {
   return panel('Credits', d.credits.length, table);
 }
 
+/* ========== Plays 枠（曲検索。TUIの SearchTrack の Plays と同じ） ========== */
+
+/** 最初に再生した月から今月までの [{y, m, n}]（再生の無い月は0） */
+function monthSeries(monthly) {
+  const keys = Object.keys(monthly).filter((k) => /^\d{4}-\d{2}$/.test(k)).sort();
+  if (!keys.length) return [];
+  const now = new Date();
+  const toNum = (k) => +k.slice(0, 4) * 12 + (+k.slice(5, 7) - 1);
+  const last = Math.max(toNum(keys[keys.length - 1]), now.getFullYear() * 12 + now.getMonth());
+  const out = [];
+  for (let i = toNum(keys[0]); i <= last; i++) {
+    const y = Math.floor(i / 12);
+    const m = (i % 12) + 1;
+    out.push({ y, m, n: monthly[`${y}-${String(m).padStart(2, '0')}`] || 0 });
+  }
+  return out;
+}
+
+/**
+ * row の中に labels（{x: 0〜1 の位置, text, cls}）を順に置く。前に置いたものと重なるもの・枠からはみ出すものは飛ばす。
+ * center なら x を中心に（はみ出すときは内側へずらす）、そうでなければ x を左端にする。最大 limit 個
+ */
+function placeLabels(row, labels, { center, limit }) {
+  row.replaceChildren();
+  const box = row.getBoundingClientRect();
+  if (!box.width) return;
+  const placed = [];
+  for (const lb of labels) {
+    if (placed.length >= limit) break;
+    const span = el('span', { class: lb.cls || '', text: lb.text });
+    span.style.left = `${lb.x * 100}%`;
+    if (center) span.style.transform = 'translateX(-50%)';
+    row.append(span);
+    let r = span.getBoundingClientRect();
+    if (center && r.left < box.left) {
+      span.style.left = '0';
+      span.style.transform = 'none';
+    } else if (center && r.right > box.right) {
+      span.style.left = 'auto';
+      span.style.right = '0';
+      span.style.transform = 'none';
+    }
+    r = span.getBoundingClientRect();
+    const overlaps = placed.some((p) => !(r.right + 4 <= p.left || p.right + 4 <= r.left));
+    if (overlaps || r.right > box.right + 0.5) span.remove();
+    else placed.push(r);
+  }
+}
+
+function playsPanel(monthly) {
+  const series = monthSeries(monthly || {});
+  const total = series.reduce((a, s) => a + s.n, 0);
+  if (!series.length) {
+    return panel('Plays', null, el('div', { class: 'panel-body faint', text: '(none)' }), 'plays-panel');
+  }
+
+  // 年ごとの横棒。最多の回数は Writer の Yearly と同じく強調
+  const years = [];
+  for (const s of series) {
+    const last = years[years.length - 1];
+    if (last && last.y === s.y) last.n += s.n;
+    else years.push({ y: s.y, n: s.n });
+  }
+  const maxYear = Math.max(...years.map((y) => y.n));
+  const yearRows = el('div', { class: 'hbars' },
+    years.flatMap((y) => [
+      el('span', { class: 'hbar-label', text: shortYear(y.y) }),
+      el('div', { class: 'hbar-track' },
+        el('div', { class: 'hbar', style: y.n ? `width:max(2px, ${(y.n / maxYear) * 100}%)` : 'width:0' })
+      ),
+      el('span', { class: `hbar-val ${y.n === maxYear ? 'top' : ''}`, text: String(y.n) }),
+    ])
+  );
+
+  // 月ごとの縦棒（右端が今月）
+  const n = series.length;
+  const maxMonth = Math.max(...series.map((s) => s.n));
+  const gap = n <= 48 ? 2 : n <= 120 ? 1 : 0;
+  const monthBars = el('div', { class: 'mbars', style: `gap:${gap}px` },
+    series.map((s) =>
+      el('div', {
+        class: 'mbar',
+        title: `${s.y}-${String(s.m).padStart(2, '0')}: ${s.n}`,
+        style: s.n ? `height:max(1px, ${(s.n / maxMonth) * 100}%)` : 'height:0',
+      })
+    )
+  );
+  const countRow = el('div', { class: 'mlabels counts' });
+  const axisRow = el('div', { class: 'mlabels axis' });
+
+  // 多い月から3つまで、棒の下に回数を書く（重なる月は飛ばして次に多い月へ）
+  const topLabels = series
+    .map((s, i) => ({ s, i }))
+    .filter(({ s }) => s.n > 0)
+    .sort((a, b) => b.s.n - a.s.n)
+    .map(({ s, i }) => ({ x: (i + 0.5) / n, text: String(s.n), cls: s.n === maxMonth ? 'top' : '' }));
+  // 目盛り: 各年の1月に年を書く。左端が1月でなければ左端にもその年
+  const axisLabels = series
+    .map((s, i) => ({ s, i }))
+    .filter(({ s, i }) => s.m === 1 || i === 0)
+    .map(({ s, i }) => ({ x: i / n, text: shortYear(s.y) }));
+
+  const layout = () => {
+    placeLabels(countRow, topLabels, { center: true, limit: 3 });
+    placeLabels(axisRow, axisLabels, { center: false, limit: Infinity });
+  };
+  new ResizeObserver(layout).observe(monthBars);
+
+  const body = el('div', { class: 'panel-body plays' }, yearRows, monthBars, countRow, axisRow);
+  return panel('Plays', total || null, body, 'plays-panel');
+}
+
 function songHead(d, labelText) {
   const soty = d.track_data && d.track_data.is_soty;
   return el('div', { class: 'song-head' },
@@ -308,9 +480,12 @@ function renderSongDetail(d, labelText) {
     );
     return;
   }
+  const withPlays = d.monthly_plays !== null && d.monthly_plays !== undefined;
   setContent(
     songHead(d, labelText),
-    el('div', { class: 'grid grid-3' }, artPanel(d), trackDataPanel(d), dropsPanel(d)),
+    el('div', { class: `grid ${withPlays ? 'grid-4' : 'grid-3'}` },
+      artPanel(d), trackDataPanel(d), dropsPanel(d), withPlays ? playsPanel(d.monthly_plays) : null
+    ),
     creditsPanel(d)
   );
 }
@@ -465,7 +640,7 @@ async function screenWriterResult(name) {
     )),
     el('tbody', null, d.stats.map((s) =>
       el('tr', null,
-        el('td', { class: roleClass(s.role), text: s.role }),
+        el('td', { class: s.role === 'plays' ? 'stat-plays' : roleClass(s.role), text: s.role }),
         el('td', { class: 'num', text: String(s.count) }),
         el('td', { class: 'num', text: s.count > 0 ? String(s.rank) : '-' })
       )
@@ -493,13 +668,20 @@ async function screenWriterResult(name) {
   // 曲リスト
   const sorted = [...d.songs];
   const songsTable = dataTable(
-    [{ label: 'Artist' }, { label: 'Track' }, { label: 'Role', cls: 'nowrap' }, { label: 'Date', cls: 'nowrap col-mid' }],
+    [
+      { label: 'Artist' },
+      { label: 'Track' },
+      { label: 'Role', cls: 'nowrap' },
+      { label: 'Date', cls: 'nowrap col-mid' },
+      { label: 'Plays', cls: 'num nowrap' },
+    ],
     sorted,
     (s) => [
       { text: s.artist, href: songLink(s.artist, s.track) },
       { text: s.track, cls: s.is_soty ? 'gold' : '', href: songLink(s.artist, s.track) },
       { text: s.role || '', cls: roleClass(s.role) },
       { text: s.date || '' },
+      fmtPlays(s.plays),
     ]
   );
 
@@ -530,6 +712,9 @@ function viewTabs(active) {
     )
   );
 }
+
+/** View > TrackData の並べ替え（{col, desc}）。画面を出ても残す */
+let trackSort = null;
 
 async function screenView(kind, filter) {
   showLoading();
@@ -573,6 +758,9 @@ async function screenView(kind, filter) {
   if (kind === 'tracks') {
     const f = filter || 'all';
     const rows = await api('/api/view/tracks', { filter: f });
+    // Artist は五十音順ではなく ArtistData で並べた順（既定の並び）
+    const artistRank = new Map();
+    for (const t of rows) if (!artistRank.has(t.artist)) artistRank.set(t.artist, artistRank.size);
     const chips = el('div', { class: 'chips' },
       [['all', 'All'], ['soty', 'SOTY'], ['aoty', 'AOTY']].map(([key, label]) =>
         el('a', {
@@ -594,10 +782,9 @@ async function screenView(kind, filter) {
           { label: 'Track' },
           { label: 'Genre', cls: 'col-lo' },
           { label: 'Dur', cls: 'num nowrap' },
-          { label: 'BPM', cls: 'num col-mid' },
+          { label: 'BPM', cls: 'num nowrap col-mid' },
           { label: 'Rel', cls: 'nowrap col-lo' },
-          { label: 'A', cls: 'col-mid' },
-          { label: 'S', cls: 'col-mid' },
+          { label: 'Plays', cls: 'num nowrap' },
         ],
         rows,
         cellsOf: (t) => [
@@ -610,11 +797,28 @@ async function screenView(kind, filter) {
           fmtDuration(t.duration),
           t.bpm || '',
           fmtRelease(t),
-          { text: t.is_aoty ? '★' : '', cls: 'gold' },
-          { text: t.is_soty ? '★' : '', cls: 'gold' },
+          fmtPlays(t.plays),
         ],
         textOf: (t) => [t.artist, t.label, t.date, t.album, t.track, fmtGenres(t.genres), t.bpm].join(' '),
         chips,
+        // 並べ替えは All / SOTY / AOTY を切り替えてもそのまま（TUIと同じ）
+        sort: {
+          keys: [
+            (t) => sortNum(artistRank.get(t.artist)),
+            (t) => sortText(t.label),
+            (t) => sortText(t.date),
+            (t) => sortText(t.album),
+            (t) => sortText(t.track),
+            (t) => sortText(fmtGenres(t.genres)),
+            (t) => (t.duration === null || t.duration === undefined ? null : sortNum(t.duration)),
+            // MIXX など数値でないものは数値の後ろ
+            (t) => (/^\d+$/.test(t.bpm || '') ? sortNum(+t.bpm) : sortText(t.bpm)),
+            (t) => (t.is_title ? sortNum(0) : t.is_prerelease ? sortNum(1) : null),
+            (t) => sortNum(t.plays || 0),
+          ],
+          state: trackSort,
+          onChange: (state) => { trackSort = state; },
+        },
       })
     );
     return;
@@ -671,6 +875,68 @@ async function screenView(kind, filter) {
   setContent(viewTabs(''), el('div', { class: 'empty', text: 'Unknown view' }));
 }
 
+/* ========== 画面: Ranking > Writer ========== */
+
+const RANKING_ROLES = ['lyricist', 'composer', 'arranger', 'writer'];
+
+/** 並べ方と Role の絞り込み。画面を出ても残す（TUIと同じ） */
+const rankingState = { by: 'songs', role: 'all' };
+
+function rankingLink(by, role) {
+  return `#/ranking/writer/${by}/${role}`;
+}
+
+async function screenRanking(by, role) {
+  rankingState.by = by === 'plays' ? 'plays' : 'songs';
+  rankingState.role = RANKING_ROLES.includes(role) ? role : 'all';
+  const byPlays = rankingState.by === 'plays';
+
+  showLoading();
+  const rows = await api('/api/ranking/writers', {
+    by: rankingState.by,
+    role: rankingState.role === 'all' ? '' : rankingState.role,
+  });
+
+  const chip = (label, href, active) => el('a', { href, class: active ? 'active' : '', text: label });
+  const chips = el('div', { class: 'chips' },
+    chip('Songs', rankingLink('songs', rankingState.role), !byPlays),
+    chip('Plays', rankingLink('plays', rankingState.role), byPlays),
+    el('span', { class: 'chip-sep', text: '│' }),
+    chip('All', rankingLink(rankingState.by, 'all'), rankingState.role === 'all'),
+    RANKING_ROLES.map((r) => chip(r, rankingLink(rankingState.by, r), rankingState.role === r))
+  );
+
+  // 再生回数の順位は、1回も再生していなければ出さない
+  const playsRank = (w) => (w.plays > 0 ? String(w.plays_rank) : '-');
+  setContent(
+    filterableTable({
+      title: `Writers${rankingState.role === 'all' ? '' : ` [${rankingState.role}]`}`,
+      cols: [
+        { label: '#', cls: 'num nowrap' },
+        { label: 'Writer' },
+        { label: byPlays ? 'Songs' : 'Songs ▼', cls: `num nowrap ${byPlays ? '' : 'sorted'}` },
+        { label: byPlays ? 'Plays ▼' : 'Plays', cls: `num nowrap ${byPlays ? 'sorted' : ''}` },
+        // もう一方で並べたときの順位（曲数のわりによく聴いている作家などが分かる）
+        { label: byPlays ? 'Songs #' : 'Plays #', cls: 'num nowrap col-mid' },
+        { label: 'Top Track', cls: 'col-lo' },
+        { label: 'Top Plays', cls: 'num nowrap col-lo' },
+      ],
+      rows,
+      cellsOf: (w) => [
+        byPlays ? playsRank(w) : String(w.songs_rank),
+        { text: w.name, href: writerLink(w.name), cls: w.known ? 'known' : '' },
+        String(w.songs),
+        String(w.plays),
+        byPlays ? String(w.songs_rank) : playsRank(w),
+        w.top ? { text: `${w.top.artist} - ${w.top.track}`, href: songLink(w.top.artist, w.top.track) } : '',
+        w.top ? String(w.top.plays) : '',
+      ],
+      textOf: (w) => w.name,
+      chips,
+    })
+  );
+}
+
 /* ========== ルーティング ========== */
 
 function debounce(fn, ms) {
@@ -710,6 +976,11 @@ async function route() {
     } else if (parts[0] === 'view') {
       markTab('view');
       await screenView(parts[1] || 'log', parts[2]);
+    } else if (parts[0] === 'ranking') {
+      markTab('ranking');
+      // #/ranking だけなら前回の並べ方・絞り込みで
+      if (parts.length < 4) await screenRanking(rankingState.by, rankingState.role);
+      else await screenRanking(parts[2], parts[3]);
     } else {
       markTab('home');
       await screenHome();

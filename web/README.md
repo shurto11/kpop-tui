@@ -20,7 +20,8 @@ scripts/kpop-web.sh  起動 + tailscale serve
 ```
 
 `[web] token` が無いときは `Database::open_readonly()` で開くのでマイグレーションが走らず、
-TUI版を起動したままでも書き込みが競合しない。以下はこの読み取り専用で手元から動かす場合。
+TUI版を起動したままでも書き込みが競合しない。plays.db も、あれば読み取り専用で開いて再生回数を出す
+（無ければ再生回数が空になるだけ）。以下はこの読み取り専用で手元から動かす場合。
 
 ## 起動（手元の kpop.db を見るだけのとき）
 
@@ -56,24 +57,36 @@ KPOP_WEB_ADDR=100.119.188.59:8787 cargo run --release --bin kpop-web
 | `#/` | Today's Drops（TUIのMainMenuと同じ選曲ロジック）+ TrackData + Around-The-Day Drops + Credits |
 | `#/search/writer` | Writer検索（前方一致サジェスト） |
 | `#/search/track` | 曲検索（Artist → Track のサジェスト） |
-| `#/writer/<name>` | Writer検索結果（WriterData / Statistics+Rank / 年別グラフ / 曲リスト） |
-| `#/song/<artist>/<track>` | 曲検索結果 |
+| `#/writer/<name>` | Writer検索結果（WriterData / Statistics+Rank（`plays` 行付き）/ 年別グラフ / 曲リスト（Plays 列付き）） |
+| `#/song/<artist>/<track>` | 曲検索結果（Home の内容 + Plays 枠） |
 | `#/view/log` | 入力順（新しい順） |
 | `#/view/credits` | CreditData（Artist順・日付順） |
-| `#/view/tracks` `#/view/tracks/soty` `#/view/tracks/aoty` | TrackData |
+| `#/view/tracks` `#/view/tracks/soty` `#/view/tracks/aoty` | TrackData（Plays 列付き。見出しを押すと並べ替え） |
 | `#/view/artists` / `#/view/writers` | ArtistData / WriterData |
+| `#/ranking/writer/<songs\|plays>/<role>` | Ranking > Writer（role は `all` / `lyricist` / `composer` / `arranger` / `writer`）。`#/ranking` は前回の並べ方で開く |
 
 各Viewには絞り込み入力があり、9,000件超のCreditDataもスクロールに応じて
 120行ずつ追加描画する。Artist/Track/Name のセルはリンクになっていて相互に辿れる。
+
+TUI に合わせているところ:
+
+- **Plays 枠**（曲検索）: 年ごとの再生回数を横棒、月ごとを縦棒（最初に再生した月から今月まで）で出し、
+  多い月3つは棒の下に回数を書く（重なる月は飛ばす）。最多の回数は黄色の太字。
+  TUI と同じく Home には出さない。ブラウザ版は枠の幅に合わせて棒を細くするので、古い年・月は切らない。
+- **TrackData の並べ替え**: 見出しを押すとその列で昇順、もう一度押すと降順。空欄はどちらでも末尾、
+  Artist は ArtistData の並び順。All / SOTY / AOTY を切り替えても並べ替えはそのまま。
+- **Ranking > Writer**: 曲数 / 再生回数と Role の絞り込みはチップで切り替える。並べていない方の順位と、
+  いちばん再生した曲（Top Track）も出す。WriterData を登録した作家は太字。
 
 ## API
 
 | エンドポイント | 返すもの |
 | --- | --- |
-| `GET /api/home` | 今日の曲の詳細 (`SongDetail`) |
-| `GET /api/search/track?artist=&track=` | 曲詳細 |
-| `GET /api/search/writer?name=` | Writer統計・順位・年別・曲リスト |
-| `GET /api/view/{log,credits,tracks,artists,writers}` | 各テーブル（tracks は `?filter=soty\|aoty`） |
+| `GET /api/home` | 今日の曲の詳細 (`SongDetail`。`monthly_plays` は null) |
+| `GET /api/search/track?artist=&track=` | 曲詳細 + 月ごとの再生回数 `monthly_plays`（`"YYYY-MM"` → 回数） |
+| `GET /api/search/writer?name=` | Writer統計・順位（`plays` 行を含む）・年別・曲リスト（各曲に `plays`） |
+| `GET /api/view/{log,credits,tracks,artists,writers}` | 各テーブル（tracks は `?filter=soty\|aoty`、各曲に `plays`） |
+| `GET /api/ranking/writers?by=songs\|plays&role=` | Ranking > Writer の並び（`songs_rank` / `plays_rank` / `top` / `known`） |
 | `GET /api/suggest/{writers,artists,tracks}?q=&artist=` | 入力補完 |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
 
@@ -89,4 +102,5 @@ TUI との同期用（`[web] token` があるときだけ。`Authorization: Bear
 ## 未実装
 
 書き込み系（Input / AutoAdd / Genius スクレイピング / Quiz）はTUI版のみ。
-ブラウザ版は読み取り専用。
+ブラウザ版は読み取り専用（TrackData の SOTY / AOTY の切り替えなども TUI のみ）。
+曲の再生（`c` / `x`）もできないので、Spotify で開くリンクを使う。

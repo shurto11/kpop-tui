@@ -355,6 +355,7 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 
 サーバーの `kpop-web` がブラウザ版も配る。tailnet 内の端末（スマホなど）から
 `https://dynabook.tail03bd8e.ts.net:8788/` を開くと、閲覧・検索できる（書き込みは TUI だけ）。
+再生回数（TrackData の Plays 列・曲検索の Plays 枠・WriterSearch の `plays` 行）と Ranking > Writer も TUI と同じように見られる。
 
 サーバーを使わずに手元の kpop.db を見るだけなら、開発機で次を実行する（`[web] token` が無ければ読み取り専用で開く）。
 

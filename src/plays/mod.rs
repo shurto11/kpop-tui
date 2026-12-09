@@ -102,6 +102,14 @@ impl PlayDb {
         Ok(Self { conn })
     }
 
+    /// 再生ログのDBを読み取り専用で開く（ブラウザ版を写しの横で動かすとき。書き込むのは TUI だけ）
+    pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("Failed to open plays database (read-only)")?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self { conn })
+    }
+
     /// データダウンロードの再生を追加する。取り込み済みの再生は飛ばす。戻り値は新しく入った件数
     pub fn insert_spotify(&self, plays: &[Play]) -> Result<usize> {
         self.insert(SOURCE_SPOTIFY, plays)
@@ -207,6 +215,18 @@ impl PlayDb {
     pub fn clear(&self) -> Result<()> {
         self.conn.execute("DELETE FROM play_log", [])?;
         Ok(())
+    }
+
+    /// play_counts の数え直しが要るかの判定用。再生ログの状態（version）と、
+    /// 再生との突き合わせに使う TrackData の項目（artist, track, spotify）から作る
+    pub fn counts_key(&self, tracks: &[TrackData]) -> Result<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.version()?.hash(&mut h);
+        for t in tracks {
+            (&t.artist, &t.track, &t.spotify).hash(&mut h);
+        }
+        Ok(h.finish())
     }
 
     /// TrackData の (artist, track) ごとの再生回数。再生の無い曲は入らない
