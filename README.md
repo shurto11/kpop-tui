@@ -8,7 +8,9 @@ Genius からクレジットを、songbpm.com から BPM を取り込み、Write
 - Spotify のお気に入りから新しい曲をまとめて取り込む **AutoAdd**
 - spotatui 経由で曲を再生しながら閲覧、イントロ当ての **Quiz**
 - 曲ごとの**再生回数**（過去分は Spotify のデータダウンロード、以降は ListenBrainz）
-- 同じ DB を読み取り専用で開くブラウザ版 `kpop-web`（[web/README.md](web/README.md)）
+- DB は自宅サーバー（dynabook）の `kpop-web` が持ち、TUI は手元の写しを読んで書き込みだけ送る
+  （[サーバー（dynabook）](#サーバーdynabook)）
+- 同じ DB をスマホなどから閲覧できるブラウザ版（[web/README.md](web/README.md)）
 
 ## 必要なもの
 
@@ -16,9 +18,9 @@ Genius からクレジットを、songbpm.com から BPM を取り込み、Write
 | --- | --- |
 | ビルド | Rust（edition 2021） |
 | AutoAdd・再生・Quiz | [spotatui](https://github.com/LargeModGames/spotatui)（認証済みであること） |
-| 終了時の SQL ダンプ push | `python3`、`git`、データ用リポジトリ `kpop-tui-data` |
+| SQL ダンプの push | `python3`、`git`、データ用リポジトリ `kpop-tui-data` |
 | 再生回数 | Spotify と連携した ListenBrainz アカウント（YouTube は Web Scrobbler から）、Spotify の拡張ストリーミング再生履歴 |
-| ブラウザ版の公開 | Tailscale |
+| サーバー・ブラウザ版の公開 | Tailscale（TUI を動かすマシンとサーバーが同じ tailnet にいること） |
 
 spotatui が無くても、手動入力・検索・閲覧は使える。
 
@@ -33,19 +35,18 @@ kpop-tui
 
 ### データの置き場所
 
-データディレクトリは `~/ssd/tui/kpop-tui/` に固定されている（`src/main.rs` と `src/bin/web.rs` の `get_data_dir()`）。
+データディレクトリは既定で `~/ssd/tui/kpop-tui/`（`src/lib.rs` の `data_dir()`）。
+環境変数 `KPOP_DATA_DIR` があればそこを使う（サーバーでは `~/kpop-tui`）。
 どこから起動しても、以下はこのディレクトリから読み書きされる。
 
 ```
 ~/ssd/tui/kpop-tui/
 ├── config.toml              設定（初回起動時にデフォルト値で自動生成）
-├── kpop.db                  SQLite データベース
-├── plays.db                 再生ログ（再生回数用。バックアップしない）
-├── backup/                  終了時に書き出される CSV
-└── scripts/backup-data.sh   終了時に実行される SQL ダンプ push
+├── kpop.db                  SQLite データベース（[server] があればサーバーの写し）
+├── plays.db                 再生ログ（再生回数用。[server] があればサーバーの写し）
+├── backup/                  終了時に書き出される CSV（[server] が無いときだけ）
+└── scripts/backup-data.sh   終了時に実行される SQL ダンプ push（[server] が無いときだけ）
 ```
-
-別の場所で使う場合は `get_data_dir()` を書き換える。
 
 ## 設定（config.toml）
 
@@ -58,6 +59,13 @@ path = "kpop.db"     # データディレクトリからの相対パス
 
 [listenbrainz]       # 無ければ再生回数の同期をしない
 user = "..."         # ListenBrainz のユーザー名（公開 API なのでトークンは要らない）
+
+[server]             # TUI 側: DB を持つサーバー。無ければ手元の kpop.db を直接使う
+url = "https://dynabook.tail03bd8e.ts.net:8788"
+token = "..."        # サーバーの [web] token と同じもの
+
+[web]                # サーバー側（kpop-web）: あれば DB の正として TUI からの書き込みを受け付ける
+token = "..."        # `openssl rand -hex 32` などで作る
 ```
 
 `access_token` は [Genius の API Clients](https://genius.com/api-clients) でクライアントを作り、
@@ -206,7 +214,7 @@ Ranking > Writer の再生回数は、作家ごとに関わった曲の再生回
 | --- | --- | --- |
 | 過去 | Spotify のデータダウンロード（拡張ストリーミング再生履歴） | `--import-spotify-history` で一度だけ |
 | 〜2026-11 | Last.fm の scrobble | 取り込み済み（もう取らない） |
-| それ以降 | ListenBrainz（Spotify 連携と、YouTube を送る Web Scrobbler） | TUI 起動中に1分ごと（`--sync-listenbrainz` でも可） |
+| それ以降 | ListenBrainz（Spotify 連携と、YouTube を送る Web Scrobbler） | サーバーが1分ごと（[server] が無ければ TUI 起動中に。`--sync-listenbrainz` でも可） |
 
 - 元データどうしで重なる期間は、前の元データの最後の再生より後だけを数える（二重に数えない）。
   データダウンロードを後から取り込み直すと、その期間は scrobble ではなくデータダウンロードで数える。
@@ -252,7 +260,9 @@ Spotify は 2026年7月から連携の有効期限を6か月にしたので、Li
 スキーマは起動時に自動で作成・マイグレーションされる。
 
 再生ログは別ファイルの `plays.db`（`play_log` テーブル）に置く。全期間の履歴は大きく、
-終了時の SQL ダンプに毎回載ってしまうため。データダウンロードと ListenBrainz から作り直せるので、バックアップはしない。
+SQL ダンプに毎回載ってしまうため。データダウンロードと ListenBrainz から作り直せるので、バックアップはしない。
+
+`sync_rev` は変更の通し番号で、上の7テーブルに書き込むたびにトリガーで進む。TUI はこれが変わったら写しを取り直す。
 
 ## CLI
 
@@ -274,11 +284,55 @@ ID の無い名前を含む曲を Genius で引き直し、今のクレジット
 （ページの方は Cloudflare に弾かれている間は使えず、別名だけで照合する）。
 1曲ごとに保存するので途中で止めても次回は続きから進む（全曲で数十分かかる）。
 最後に、自動で紐付けた名前と、ID が付かなかった名前（WriterAka で手作業する対象）を一覧で出す。
-TUI を閉じてから実行すること。
+
+`[server]` があるときは、書き込む CLI（`--import-*`、`--backfill-genius-ids`、`--sync-listenbrainz`）は
+写しに書いても消えるので動かさない。サーバーで実行する:
+
+```bash
+ssh dynabook
+KPOP_DATA_DIR=~/kpop-tui ~/kpop-tui/kpop-tui --backfill-genius-ids
+```
+
+## サーバー（dynabook）
+
+DB（kpop.db・plays.db）は自宅の dynabook に置き、`kpop-web` が持つ。tailnet 内だけに公開する。
+
+- **TUI:** 起動するとサーバーから変わった分を取り込み、以後1分ごとに見に行く。
+  kpop.db は変更の通し番号が変わったら丸ごと（gzip で 1MB 弱）、plays.db は追記だけなので増えた行だけを取る。
+  読むのはすべて手元の写しからなので、画面の動きは今までと変わらない。
+- **書き込み:** まずサーバーへ送り、通ったら写しにも同じ書き込みをする。
+- **サーバーに届かないとき:** ヘッダーに `Server: unreachable` が出る。写しを読むことはできるが、書き込みはエラーになる。
+- **ListenBrainz・バックアップ:** サーバーが受け持つ（TUI を閉じている間も再生を取り込む）。
+
+| サーバー上 | 中身 |
+| --- | --- |
+| `~/kpop-tui/` | `kpop-web`・`kpop-tui`（CLI 用）・`backup-data.sh`・`config.toml`・`kpop.db`・`plays.db` |
+| `~/kpop-tui-data/` | SQL ダンプを push するリポジトリ |
+| `kpop-web.service` | systemd user service。`127.0.0.1:8788` で待ち受ける |
+| `kpop-backup.timer` | 1時間ごとに `backup-data.sh` を回す |
+| `tailscale serve` | `https://dynabook.tail03bd8e.ts.net:8788` → `127.0.0.1:8788` |
+
+入れ替えは開発機から:
+
+```bash
+./scripts/deploy.sh            # ビルドして送り、kpop.db を控えてから差し替える（応答が無ければ戻す）
+```
+
+初めて置くとき（一度だけ）:
+
+1. サーバーで `mkdir ~/kpop-tui` し、`git clone git@github.com:shurto11/kpop-tui-data.git ~/kpop-tui-data`
+   （コミットに使う `user.name` / `user.email` をそのリポジトリに設定しておく）。
+2. 開発機の TUI を閉じてから、`kpop.db`・`plays.db` をサーバーの `~/kpop-tui/` に写す。
+   `config.toml` も写し、`[web] token` を足す（`[server]` は書かない）。
+3. `./scripts/deploy.sh` を実行し、サーバーで `tailscale serve --bg --https=8788 http://127.0.0.1:8788`。
+4. 開発機の `config.toml` に `[server]` を足す。手元の kpop.db・plays.db はそのまま写しになる。
 
 ## バックアップ
 
-TUI を終了すると、自動で次の2つが走る。
+`[server]` があるときは、サーバーの `kpop-backup.timer` が1時間ごとに `backup-data.sh` を回し、
+kpop.db の SQL ダンプを `kpop-tui-data` にコミットして push する（変更があるときだけ）。TUI の終了時には何もしない。
+
+`[server]` が無いときは、TUI を終了すると自動で次の2つが走る。
 
 1. `backup/` に全テーブルの CSV を書き出す（`credit.csv` `track.csv` `artist.csv` `writer.csv` `writer_aka.csv`）。
 2. `scripts/backup-data.sh` があれば実行し、`kpop.db` の SQL ダンプを
@@ -299,8 +353,10 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 
 ## ブラウザ版（kpop-web）
 
-TUI と同じ `kpop.db` を読み取り専用で開き、スマホなどから閲覧・検索できる。
-Tailscale で tailnet 内だけに公開する。
+サーバーの `kpop-web` がブラウザ版も配る。tailnet 内の端末（スマホなど）から
+`https://dynabook.tail03bd8e.ts.net:8788/` を開くと、閲覧・検索できる（書き込みは TUI だけ）。
+
+サーバーを使わずに手元の kpop.db を見るだけなら、開発機で次を実行する（`[web] token` が無ければ読み取り専用で開く）。
 
 ```bash
 ./scripts/kpop-web.sh          # 127.0.0.1:8787 で起動して tailscale serve
@@ -324,16 +380,18 @@ Tailscale で tailnet 内だけに公開する。
 ```
 src/
 ├── main.rs        bin: kpop-tui（起動、イベントループ、終了時バックアップ）
-├── bin/web.rs     bin: kpop-web（axum サーバー + JSON API）
+├── bin/web.rs     bin: kpop-web（axum サーバー + JSON API + TUI との同期）
 ├── lib.rs         TUI 版とブラウザ版で共有するライブラリ
 ├── db/            SQLite の操作・マイグレーション・CSV 入出力
 ├── models/        データ構造と config
 ├── scraper/       Genius / songbpm / ジャケットの取得
 ├── spotify/       お気に入りの取得（spotatui のトークンを利用）
+├── sync/          サーバーとの同期（書き込みの送信、写しの取り込み）
 └── tui/
     ├── app.rs     画面と状態
     ├── input.rs   キー入力の処理
     └── ui.rs      描画
 web/               ブラウザ版のフロントエンド（バイナリに埋め込み）
-scripts/           ブラウザ版の起動、データのバックアップ
+scripts/           サーバーへの入れ替え、ブラウザ版の起動、データのバックアップ
+deploy/            サーバーの systemd unit（kpop-web、1時間ごとのバックアップ）
 ```

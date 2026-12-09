@@ -1,7 +1,11 @@
 # kpop-web — ブラウザ版
 
-TUI版 (`kpop-tui`) と同じ `kpop.db` を**読み取り専用**で開き、スマホのブラウザから
-閲覧・検索できるようにしたもの。Tailscale 経由で tailnet 内にだけ公開する。
+`kpop.db` をスマホのブラウザから閲覧・検索できるようにしたもの。Tailscale 経由で tailnet 内にだけ公開する。
+ブラウザからは閲覧だけ。
+
+ふだんは dynabook で DB の正を持つサーバーとして動いている（`config.toml` に `[web] token` があるとき）。
+そのときは kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（`/api/sync/*`）も受け付ける。
+置き方は [README の「サーバー（dynabook）」](../README.md#サーバーdynabook)。公開先は `https://dynabook.tail03bd8e.ts.net:8788/`。
 
 ## 構成
 
@@ -15,10 +19,10 @@ web/app.js
 scripts/kpop-web.sh  起動 + tailscale serve
 ```
 
-DBは `Database::open_readonly()` で開くのでマイグレーションが走らず、
-TUI版を起動したままでも書き込みが競合しない。
+`[web] token` が無いときは `Database::open_readonly()` で開くのでマイグレーションが走らず、
+TUI版を起動したままでも書き込みが競合しない。以下はこの読み取り専用で手元から動かす場合。
 
-## 起動
+## 起動（手元の kpop.db を見るだけのとき）
 
 ```bash
 # 初回のみ tailscale を sudo 無しで操作できるようにしておくと楽
@@ -72,6 +76,15 @@ KPOP_WEB_ADDR=100.119.188.59:8787 cargo run --release --bin kpop-web
 | `GET /api/view/{log,credits,tracks,artists,writers}` | 各テーブル（tracks は `?filter=soty\|aoty`） |
 | `GET /api/suggest/{writers,artists,tracks}?q=&artist=` | 入力補完 |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
+
+TUI との同期用（`[web] token` があるときだけ。`Authorization: Bearer <token>` が要る）:
+
+| エンドポイント | 用途 |
+| --- | --- |
+| `POST /api/sync/op` | TUI からの書き込み1つ（`src/sync/mod.rs` の `Op`）。返すのは書き込み後の通し番号 |
+| `GET /api/sync/state` | kpop.db の通し番号、play_log の最後の rowid、ListenBrainz の同期のエラー |
+| `GET /api/sync/snapshot` | kpop.db 全体（`VACUUM INTO` で取った写し）。通し番号はヘッダー `x-kpop-rev` |
+| `GET /api/sync/plays?after=&limit=` | rowid が after より後の再生と、after 以下の件数（写しの食い違いの確かめ用） |
 
 ## 未実装
 

@@ -211,6 +211,12 @@ pub struct Config {
     pub database: DatabaseConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listenbrainz: Option<ListenBrainzConfig>,
+    /// TUI 側: DB を持つサーバー（dynabook の kpop-web）。あれば手元の kpop.db はその写しになる
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerConfig>,
+    /// サーバー側（kpop-web）: TUI からの書き込みと同期を受け付ける
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
 }
 
 impl Config {
@@ -218,6 +224,32 @@ impl Config {
     pub fn listenbrainz_user(&self) -> Option<&str> {
         self.listenbrainz.as_ref().map(|c| c.user.as_str()).filter(|u| !u.is_empty())
     }
+
+    /// つなぐサーバー。設定が無い・URL が空なら None（手元の kpop.db を直接使う）
+    pub fn server(&self) -> Option<&ServerConfig> {
+        self.server.as_ref().filter(|s| !s.url.is_empty())
+    }
+
+    /// kpop-web が TUI からの書き込みを受け付けるときの token。設定が無い・空なら None（読み取り専用）
+    pub fn web_token(&self) -> Option<&str> {
+        self.web.as_ref().map(|w| w.token.as_str()).filter(|t| !t.is_empty())
+    }
+}
+
+/// TUI がつなぐサーバー
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// 例: https://dynabook.tail03bd8e.ts.net:8788
+    pub url: String,
+    /// サーバーの [web] token と同じもの
+    pub token: String,
+}
+
+/// サーバー側（kpop-web）の設定
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebConfig {
+    /// TUI からの書き込み・同期に要る Bearer token。`openssl rand -hex 32` などで作る
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,6 +279,8 @@ impl Default for Config {
                 path: "kpop.db".to_string(),
             },
             listenbrainz: None,
+            server: None,
+            web: None,
         }
     }
 }

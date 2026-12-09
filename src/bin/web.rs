@@ -1,12 +1,17 @@
 //! kpop-tui のブラウザ版サーバー。
 //!
-//! TUI版と同じ SQLite を読み取り専用で開き、JSON API + 静的アセットを配信する。
+//! JSON API + 静的アセットを配信する。ブラウザからは閲覧だけ。
 //! Tailscale 経由での公開を想定しているので、既定では 127.0.0.1 にのみバインドし、
 //! `tailscale serve` にプロキシさせる。
+//!
+//! config.toml に `[web] token` があれば DB の正を持つサーバーとして動く（dynabook）。
+//! kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（/api/sync/*）を受け付け、
+//! ListenBrainz の再生も取り込む。token が無ければ kpop.db を読み取り専用で開くだけ。
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -14,15 +19,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::{
     extract::{Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 
 use kpop_tui::db::Database;
 use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, WriterData};
+use kpop_tui::plays::PlayDb;
+use kpop_tui::sync::{self, Op, OpResponse, PlaysPage};
+
+/// ListenBrainz を見に行く間隔（TUI がやっていたのと同じ）
+const LISTENBRAINZ_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 // ========== 静的アセット（バイナリに埋め込む） ==========
 
@@ -39,6 +49,19 @@ struct AppState {
     /// Spotify oEmbed のサムネイルURLキャッシュ。
     /// 失敗（None）も一定時間は覚えておき、ネットワーク断のときに毎回待たされないようにする。
     art_cache: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// DB の正を持つとき（[web] token があるとき）だけ
+    sync: Option<SyncState>,
+}
+
+/// TUI との同期に使うもの
+struct SyncState {
+    /// /api/sync/* に要る Bearer token
+    token: String,
+    plays: Mutex<PlayDb>,
+    /// ListenBrainz の同期が失敗していれば、その内容（TUI に見せる）
+    listenbrainz_error: Arc<Mutex<Option<String>>>,
+    /// 写しの一時ファイル名を重ねないための番号
+    snapshot_seq: AtomicU64,
 }
 
 type Shared = Arc<AppState>;
@@ -162,19 +185,44 @@ struct UrlQuery {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = load_config()?;
-    let db_path = get_data_dir().join(&config.database.path);
+    let data_dir = kpop_tui::data_dir();
+    let config = load_config(&data_dir)?;
+    let db_path = data_dir.join(&config.database.path);
 
-    if !db_path.exists() {
-        anyhow::bail!("Database not found: {}", db_path.display());
-    }
-
-    let db = Database::open_readonly(&db_path)
-        .with_context(|| format!("Failed to open {}", db_path.display()))?;
+    let (db, sync) = match config.web_token() {
+        // DB の正を持つ。スキーマのマイグレーションもここで走る
+        Some(token) => {
+            let db = Database::open(&db_path)
+                .with_context(|| format!("Failed to open {}", db_path.display()))?;
+            let plays_path = data_dir.join("plays.db");
+            let listenbrainz_error = Arc::new(Mutex::new(None));
+            match config.listenbrainz_user() {
+                Some(user) => spawn_listenbrainz_sync(user.to_string(), plays_path.clone(), listenbrainz_error.clone()),
+                None => println!("  [listenbrainz] user が無いので、再生は取り込まない"),
+            }
+            let sync = SyncState {
+                token: token.to_string(),
+                plays: Mutex::new(PlayDb::open(&plays_path)?),
+                listenbrainz_error,
+                snapshot_seq: AtomicU64::new(0),
+            };
+            (db, Some(sync))
+        }
+        None => {
+            if !db_path.exists() {
+                anyhow::bail!("Database not found: {}", db_path.display());
+            }
+            let db = Database::open_readonly(&db_path)
+                .with_context(|| format!("Failed to open {}", db_path.display()))?;
+            (db, None)
+        }
+    };
+    let serves_sync = sync.is_some();
 
     let state: Shared = Arc::new(AppState {
         db: Mutex::new(db),
         art_cache: Mutex::new(HashMap::new()),
+        sync,
     });
 
     let app = Router::new()
@@ -194,6 +242,10 @@ async fn main() -> Result<()> {
         .route("/api/suggest/artists", get(api_suggest_artists))
         .route("/api/suggest/tracks", get(api_suggest_tracks))
         .route("/api/art", get(api_art))
+        .route(sync::PATH_OP, post(api_sync_op))
+        .route(sync::PATH_STATE, get(api_sync_state))
+        .route(sync::PATH_SNAPSHOT, get(api_sync_snapshot))
+        .route(sync::PATH_PLAYS, get(api_sync_plays))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
@@ -203,7 +255,11 @@ async fn main() -> Result<()> {
         .with_context(|| format!("Failed to bind {}", addr))?;
 
     println!("kpop-web listening on http://{}", addr);
-    println!("  db: {}", db_path.display());
+    println!(
+        "  db: {} ({})",
+        db_path.display(),
+        if serves_sync { "read-write, TUI sync enabled" } else { "read-only" }
+    );
     println!("  tailnet:  tailscale serve --bg {}", addr.port());
 
     axum::serve(listener, app).await?;
@@ -225,14 +281,8 @@ fn listen_addr() -> Result<SocketAddr> {
         .with_context(|| format!("Invalid listen address: {}", raw))
 }
 
-fn get_data_dir() -> PathBuf {
-    dirs::home_dir()
-        .map(|h| h.join("ssd").join("tui").join("kpop-tui"))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn load_config() -> Result<Config> {
-    let path = get_data_dir().join("config.toml");
+fn load_config(data_dir: &Path) -> Result<Config> {
+    let path = data_dir.join("config.toml");
     if path.exists() {
         let content = std::fs::read_to_string(&path)?;
         Ok(toml::from_str(&content)?)
@@ -589,4 +639,150 @@ fn around_day_groups(
                 .collect(),
         })
         .collect()
+}
+
+// ========== TUI との同期（[web] token があるときだけ） ==========
+
+/// /api/sync/* の入り口。token が合わなければ 401、同期をしていなければ 404
+fn authorize<'a>(st: &'a AppState, headers: &HeaderMap) -> std::result::Result<&'a SyncState, Response> {
+    let Some(sync) = st.sync.as_ref() else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if given == Some(sync.token.as_str()) {
+        Ok(sync)
+    } else {
+        let body = Json(serde_json::json!({ "error": "unauthorized" }));
+        Err((StatusCode::UNAUTHORIZED, body).into_response())
+    }
+}
+
+/// TUI からの書き込み
+async fn api_sync_op(State(st): State<Shared>, headers: HeaderMap, Json(op): Json<Op>) -> Response {
+    if let Err(denied) = authorize(&st, &headers) {
+        return denied;
+    }
+    let db = st.db.lock().unwrap();
+    match op.apply(&db).and_then(|_| db.rev()) {
+        Ok(rev) => Json(OpResponse { rev }).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+/// kpop.db の通し番号と、再生ログの最後の rowid
+async fn api_sync_state(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let sync = match authorize(&st, &headers) {
+        Ok(sync) => sync,
+        Err(denied) => return denied,
+    };
+    let result = (|| -> Result<sync::State> {
+        let rev = st.db.lock().unwrap().rev()?;
+        let (_, plays_max_rowid) = sync.plays.lock().unwrap().version()?;
+        let listenbrainz_error = sync.listenbrainz_error.lock().unwrap().clone();
+        Ok(sync::State { rev, plays_max_rowid, listenbrainz_error })
+    })();
+    match result {
+        Ok(state) => Json(state).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+/// kpop.db 全体の写し。通し番号はヘッダーに入れる
+async fn api_sync_snapshot(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let sync = match authorize(&st, &headers) {
+        Ok(sync) => sync,
+        Err(denied) => return denied,
+    };
+    let path = std::env::temp_dir().join(format!(
+        "kpop-snapshot-{}-{}.db",
+        std::process::id(),
+        sync.snapshot_seq.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<(i64, Vec<u8>)> {
+        st.db.lock().unwrap().snapshot_to(&path)?;
+        // 通し番号は写しそのものから読む（取ったあとに書き込みが入ってもずれない）
+        let rev = Database::open_readonly(&path)?.rev()?;
+        Ok((rev, std::fs::read(&path)?))
+    })();
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Ok((rev, bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/vnd.sqlite3".to_string()),
+                (HeaderName::from_static(sync::REV_HEADER), rev.to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlaysQuery {
+    after: i64,
+    limit: usize,
+}
+
+/// 再生ログのうち rowid が after より後の行
+async fn api_sync_plays(State(st): State<Shared>, headers: HeaderMap, Query(q): Query<PlaysQuery>) -> Response {
+    let sync = match authorize(&st, &headers) {
+        Ok(sync) => sync,
+        Err(denied) => return denied,
+    };
+    let plays = sync.plays.lock().unwrap();
+    let result = (|| -> Result<PlaysPage> {
+        Ok(PlaysPage {
+            upto_count: plays.count_upto(q.after)?,
+            rows: plays.rows_after(q.after, q.limit.clamp(1, 50_000))?,
+        })
+    })();
+    match result {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+/// ListenBrainz の再生を1分ごとに取り込む（TUI を閉じている間も）
+fn spawn_listenbrainz_sync(user: String, plays_path: PathBuf, error: Arc<Mutex<Option<String>>>) {
+    std::thread::spawn(move || {
+        let plays = match PlayDb::open(&plays_path) {
+            Ok(plays) => plays,
+            Err(e) => {
+                *error.lock().unwrap() = Some(format!("{e:#}"));
+                return;
+            }
+        };
+        // ListenBrainz 側の件数。変わっていなければ再生を取りに行かない
+        let mut known_count = None;
+        loop {
+            let result = (|| -> Result<usize> {
+                let latest = plays.last_listenbrainz_at()?;
+                match kpop_tui::plays::fetch_listenbrainz(&user, known_count, latest)? {
+                    None => Ok(0),
+                    Some(update) => {
+                        let n = plays.insert_listenbrainz(&update.plays)?;
+                        known_count = Some(update.count);
+                        Ok(n)
+                    }
+                }
+            })();
+            match result {
+                Ok(n) => {
+                    *error.lock().unwrap() = None;
+                    if n > 0 {
+                        println!("ListenBrainz: {} new plays", n);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ListenBrainz: {e:#}");
+                    *error.lock().unwrap() = Some(format!("{e:#}"));
+                }
+            }
+            std::thread::sleep(LISTENBRAINZ_SYNC_INTERVAL);
+        }
+    });
 }

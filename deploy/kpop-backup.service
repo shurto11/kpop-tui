@@ -1,0 +1,11 @@
+# kpop.db の SQL ダンプを kpop-tui-data に push する（変更があるときだけ）。kpop-backup.timer が1時間ごとに起こす
+[Unit]
+Description=Back up kpop.db to the kpop-tui-data repository
+
+[Service]
+Type=oneshot
+Environment=KPOP_DB=%h/kpop-tui/kpop.db
+Environment=KPOP_DATA_REPO=%h/kpop-tui-data
+# コミットの日時とメッセージを、これまでの履歴（開発機）と同じ日本時間にする
+Environment=TZ=Asia/Tokyo
+ExecStart=%h/kpop-tui/backup-data.sh

@@ -175,12 +175,17 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Visual => "[VISUAL]",
     };
 
-    let header = Paragraph::new(Line::from(vec![
+    let mut spans = vec![
         Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("  "),
         Span::styled(mode_str, Style::default().fg(Color::Yellow)),
-    ]))
-    .block(Block::default().borders(Borders::ALL));
+    ];
+    // サーバーから取り込めていないときだけ出す（写しを読んでいるだけで、書き込みは通らないかもしれない）
+    if let Some(e) = &app.server_error {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(format!("Server: {}", e), Style::default().fg(Color::Red)));
+    }
+    let header = Paragraph::new(Line::from(spans)).block(Block::default().borders(Borders::ALL));
 
     frame.render_widget(header, area);
 }

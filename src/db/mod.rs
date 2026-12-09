@@ -10,6 +10,17 @@ pub struct Database {
     conn: Connection,
 }
 
+/// 変えると sync_rev が進むテーブル（TUI に写すデータ全部）
+const SYNCED_TABLES: [&str; 7] = [
+    "credit_data",
+    "track_data",
+    "artist_data",
+    "writer_data",
+    "writer_aka",
+    "aka_dismissed",
+    "writer_genius",
+];
+
 impl Database {
     /// データベースを開く（なければ作成）
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -140,6 +151,44 @@ impl Database {
         // マイグレーション: アーティスト名正規化（括弧内韓国語除去）
         self.migrate_normalize_artist_names()?;
 
+        self.init_sync_rev()?;
+
+        Ok(())
+    }
+
+    /// 変更の通し番号（sync_rev）と、それを進めるトリガーを作る。
+    /// TUI はサーバーの番号が前に取った写しと違えば写しを取り直す。
+    /// サーバー上で CLI（--backfill-genius-ids など）が直接書いても進むよう、アプリではなくトリガーで数える
+    fn init_sync_rev(&self) -> Result<()> {
+        let mut sql = String::from(
+            "CREATE TABLE IF NOT EXISTS sync_rev (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 rev INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO sync_rev (id, rev) VALUES (1, 0);",
+        );
+        for table in SYNCED_TABLES {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                sql.push_str(&format!(
+                    "CREATE TRIGGER IF NOT EXISTS {table}_rev_{e} AFTER {event} ON {table}
+                     BEGIN UPDATE sync_rev SET rev = rev + 1; END;",
+                    e = event.to_lowercase(),
+                ));
+            }
+        }
+        self.conn.execute_batch(&sql)?;
+        Ok(())
+    }
+
+    /// 変更の通し番号。書き込むたびに進む
+    pub fn rev(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT rev FROM sync_rev WHERE id = 1", [], |row| row.get(0))?)
+    }
+
+    /// DB 全体の写しを path に書き出す（TUI に渡す）。path は存在しないこと
+    pub fn snapshot_to(&self, path: &Path) -> Result<()> {
+        let path = path.to_str().context("Snapshot path is not UTF-8")?;
+        self.conn.execute("VACUUM INTO ?1", [path])?;
         Ok(())
     }
 
@@ -2124,5 +2173,66 @@ mod genius_aka_tests {
         let missing = db.get_tracks_missing_genius_ids().unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].2, vec!["b".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod sync_rev_tests {
+    use super::*;
+
+    #[test]
+    fn rev_advances_on_every_write_to_synced_tables() {
+        let db = Database::open(":memory:").unwrap();
+        let start = db.rev().unwrap();
+
+        let artist = ArtistData { id: None, artist: "IVE".into(), label: None, memo: None, sort_order: None };
+        db.upsert_artist(&artist).unwrap();
+        let after_insert = db.rev().unwrap();
+        assert!(after_insert > start);
+
+        db.toggle_aoty("IVE", "LOVE DIVE").unwrap();
+        let after_toggle = db.rev().unwrap();
+        assert!(after_toggle > after_insert);
+
+        db.delete_artist("IVE").unwrap();
+        assert!(db.rev().unwrap() > after_toggle);
+    }
+
+    #[test]
+    fn reopening_keeps_rev_and_does_not_add_triggers_twice() {
+        let dir = std::env::temp_dir().join(format!("kpop-rev-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kpop.db");
+        let _ = std::fs::remove_file(&path);
+
+        let db = Database::open(&path).unwrap();
+        db.add_writer_aka("A", "B").unwrap();
+        let rev = db.rev().unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.rev().unwrap(), rev);
+        db.add_writer_aka("A", "C").unwrap();
+        // トリガーが2重に付いていれば2つ進む
+        assert_eq!(db.rev().unwrap(), rev + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_has_same_data_and_rev() {
+        let dir = std::env::temp_dir().join(format!("kpop-snapshot-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot = dir.join("snapshot.db");
+        let _ = std::fs::remove_file(&snapshot);
+
+        let db = Database::open(":memory:").unwrap();
+        db.add_writer_aka("A", "B").unwrap();
+        db.snapshot_to(&snapshot).unwrap();
+
+        let copy = Database::open_readonly(&snapshot).unwrap();
+        assert_eq!(copy.rev().unwrap(), db.rev().unwrap());
+        assert_eq!(copy.get_primary_name("B").unwrap(), "A");
+        drop(copy);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

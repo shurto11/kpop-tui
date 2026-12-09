@@ -23,6 +23,9 @@ import sqlite3, sys
 src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 with open(sys.argv[2], "w", encoding="utf-8") as f:
     for line in src.iterdump():
+        # 変更の通し番号は書き込みのたびに変わるだけなので載せない（復元すると 0 から数え直す）
+        if line.startswith('INSERT INTO "sync_rev"'):
+            continue
         f.write(line + "\n")
 src.close()
 PY

@@ -7,6 +7,10 @@ use crate::db::Database;
 use crate::models::{ArtistData, BpmTrackInfo, Config, ScrapedSongInfo, TrackData, CreditData, WriterData};
 use crate::plays::{ListenBrainzUpdate, PlayDb, TrackKey};
 use crate::ranking::{rank_writers, RankBy, WriterCredit, WriterRank, ROLES};
+use crate::sync::{self, PullRequest, Pulled, Store};
+
+/// サーバーに変わった分を見に行く間隔（再生は ListenBrainz からサーバーに1分ごとに入る）
+const SERVER_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// ListenBrainz を見に行く間隔。再生は曲を聴き終わってから届くので、この程度で十分追いつく
 /// （毎回は件数だけを見て、増えていたときだけ再生を取る）
@@ -65,7 +69,8 @@ pub struct MenuItem {
 
 /// アプリケーション状態
 pub struct App {
-    pub db: Arc<Database>,
+    /// kpop.db。[server] があればサーバーの写しで、書き込みはサーバーにも送る
+    pub db: Store,
     pub config: Config,
     pub running: bool,
     pub mode: Mode,
@@ -248,6 +253,13 @@ pub struct App {
     pub listenbrainz_count: Option<u64>,
     /// 直近の同期の失敗。ViewTrackDataのタイトルに出す
     pub listenbrainz_error: Option<String>,
+    /// サーバーからの取り込み（[server] があるときだけ）。結果と、始めたときの書き込みの回数
+    server_rx: Option<mpsc::Receiver<(Result<Pulled, String>, u64)>>,
+    server_next_sync: Option<Instant>,
+    /// 手元の kpop.db を取ったときのサーバーの通し番号。まだ取っていなければ None
+    server_rev: Option<i64>,
+    /// サーバーに届かないなど、取り込みに失敗していればその内容（ヘッダーに出す）
+    pub server_error: Option<String>,
 }
 
 /// AutoAdd: 各行のGenius確認状態
@@ -488,7 +500,7 @@ impl FormField {
 }
 
 impl App {
-    pub fn new(db: Database, plays: PlayDb, config: Config) -> Self {
+    pub fn new(db: Store, plays: PlayDb, config: Config) -> Self {
         let menu_items = vec![
             MenuItem {
                 label: "Input".to_string(),
@@ -513,7 +525,7 @@ impl App {
         ];
 
         let mut app = Self {
-            db: Arc::new(db),
+            db,
             config,
             running: true,
             mode: Mode::Normal,
@@ -621,6 +633,10 @@ impl App {
             listenbrainz_next_sync: None,
             listenbrainz_count: None,
             listenbrainz_error: None,
+            server_rx: None,
+            server_next_sync: None,
+            server_rev: None,
+            server_error: None,
         };
         app.load_screen_data();
         app
@@ -698,6 +714,10 @@ impl App {
     /// ListenBrainzの同期をバックグラウンドで始める。
     /// 設定が無い・同期中・前回から間がないときは何もしない
     pub fn maybe_start_listenbrainz_sync(&mut self) {
+        // サーバーにつないでいれば、ListenBrainz はサーバーが取り込む（その分は tick_server_sync で写す）
+        if self.db.remote().is_some() {
+            return;
+        }
         let Some(user) = self.config.listenbrainz_user().map(|u| u.to_string()) else {
             return;
         };
@@ -730,18 +750,106 @@ impl App {
         match inserted {
             Ok(n) => {
                 self.listenbrainz_error = None;
-                // 他の画面にいる間は数え直さない（ViewTrackData・SearchTrackなどに入るときに数える）。
-                // RankingWriterは数え直すと並びが変わってカーソルの下の作家が入れ替わるので、入り直すまでそのまま
                 if n > 0 {
-                    match self.screen {
-                        Screen::ViewTrackData => self.refresh_play_counts(),
-                        Screen::SearchTrackResult { .. } => self.refresh_track_plays(),
-                        Screen::SearchWriterResult { .. } => self.refresh_writer_result_plays(),
-                        _ => {}
-                    }
+                    self.refresh_plays_on_screen();
                 }
             }
             Err(e) => self.listenbrainz_error = Some(e),
+        }
+    }
+
+    /// 再生が増えたときに、今の画面の再生回数を数え直す。
+    /// 他の画面にいる間は数え直さない（ViewTrackData・SearchTrackなどに入るときに数える）。
+    /// RankingWriterは数え直すと並びが変わってカーソルの下の作家が入れ替わるので、入り直すまでそのまま
+    fn refresh_plays_on_screen(&mut self) {
+        match self.screen {
+            Screen::ViewTrackData => self.refresh_play_counts(),
+            Screen::SearchTrackResult { .. } => self.refresh_track_plays(),
+            Screen::SearchWriterResult { .. } => self.refresh_writer_result_plays(),
+            _ => {}
+        }
+    }
+
+    /// サーバーから変わった分を取り込む（メインループから毎回呼ぶ）。
+    /// 間隔が空いていれば別スレッドで取りに行き、届いていれば写しに入れる
+    pub fn tick_server_sync(&mut self) {
+        if let Some(rx) = self.server_rx.take() {
+            match rx.try_recv() {
+                Ok((result, writes_at_start)) => self.finish_server_sync(result, writes_at_start),
+                Err(mpsc::TryRecvError::Empty) => self.server_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.server_error = Some("sync thread disconnected".to_string());
+                }
+            }
+            return;
+        }
+
+        let Some(remote) = self.db.remote().cloned() else {
+            return;
+        };
+        if self.server_next_sync.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.server_next_sync = Some(Instant::now() + SERVER_SYNC_INTERVAL);
+
+        let (plays_count, plays_max_rowid) = self.plays.version().unwrap_or((0, 0));
+        let req = PullRequest {
+            known_rev: self.server_rev,
+            plays_max_rowid,
+            plays_count,
+            snapshot_path: self.db.path().with_extension("db.download"),
+        };
+        let writes_at_start = self.db.writes();
+        let (tx, rx) = mpsc::channel();
+        self.server_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = sync::pull(&remote, &req).map_err(|e| sync::describe(&e));
+            let _ = tx.send((result, writes_at_start));
+        });
+    }
+
+    fn finish_server_sync(&mut self, result: Result<Pulled, String>, writes_at_start: u64) {
+        let pulled = match result {
+            Ok(pulled) => pulled,
+            Err(e) => {
+                self.server_error = Some(e);
+                return;
+            }
+        };
+        self.server_error = None;
+        self.listenbrainz_error = pulled.listenbrainz_error;
+
+        if let Some(rev) = pulled.snapshot_rev {
+            let snapshot = self.db.path().with_extension("db.download");
+            if self.db.writes() != writes_at_start {
+                // 取っている間に書き込んだので、この写しにはその分が入っていないかもしれない。すぐ取り直す
+                let _ = std::fs::remove_file(&snapshot);
+                self.server_next_sync = None;
+            } else {
+                match self.db.replace_with(&snapshot) {
+                    Ok(()) => {
+                        self.server_rev = Some(rev);
+                        // 初めての起動では写しが空のまま MainMenu を出しているので、Today's Drops を出し直す
+                        if matches!(self.screen, Screen::MainMenu) && self.home_artist.is_empty() {
+                            self.load_screen_data();
+                        }
+                    }
+                    Err(e) => self.server_error = Some(format!("{e:#}")),
+                }
+            }
+        }
+
+        let plays = pulled.plays;
+        let inserted = (|| -> anyhow::Result<usize> {
+            if plays.reset {
+                self.plays.clear()?;
+            }
+            self.plays.insert_rows(&plays.rows)
+        })();
+        match inserted {
+            Ok(n) if n > 0 || plays.reset => self.refresh_plays_on_screen(),
+            Ok(_) => {}
+            Err(e) => self.server_error = Some(format!("{e:#}")),
         }
     }
 

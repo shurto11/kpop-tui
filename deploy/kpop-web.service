@@ -1,0 +1,15 @@
+# kpop-web（DB の正を持つサーバー）の systemd user service。
+# scripts/deploy.sh が ~/.config/systemd/user/ に置いて有効にする。
+# ログインしていなくても動かすには、サーバーで一度 `sudo loginctl enable-linger $USER`（wannad と共通）。
+[Unit]
+Description=kpop-tui database server (kpop-web)
+After=network-online.target
+
+[Service]
+Environment=KPOP_DATA_DIR=%h/kpop-tui
+ExecStart=%h/kpop-tui/kpop-web --addr 127.0.0.1:8788
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use regex::Regex;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::models::TrackData;
 
@@ -66,6 +67,18 @@ impl Play {
 
 /// TrackData の (artist, track)
 pub type TrackKey = (String, String);
+
+/// play_log の1行そのまま（サーバーから TUI に写すとき）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayRow {
+    pub rowid: i64,
+    pub source: String,
+    pub played_at: i64,
+    pub artist: String,
+    pub track: String,
+    pub spotify_id: Option<String>,
+    pub ms_played: Option<i64>,
+}
 
 pub struct PlayDb {
     conn: Connection,
@@ -138,6 +151,62 @@ impl PlayDb {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
+    }
+
+    /// rowid が after より後の再生を、rowid 順に limit 件まで（TUI に写す分）
+    pub fn rows_after(&self, after: i64, limit: usize) -> Result<Vec<PlayRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, source, played_at, artist, track, spotify_id, ms_played
+             FROM play_log WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after, limit as i64], |row| {
+            Ok(PlayRow {
+                rowid: row.get(0)?,
+                source: row.get(1)?,
+                played_at: row.get(2)?,
+                artist: row.get(3)?,
+                track: row.get(4)?,
+                spotify_id: row.get(5)?,
+                ms_played: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// rowid が upto 以下の再生の件数。TUI の写しがサーバーと食い違っていないかの確かめに使う
+    pub fn count_upto(&self, upto: i64) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM play_log WHERE rowid <= ?1", [upto], |row| row.get(0))?)
+    }
+
+    /// サーバーから写した再生を、サーバーと同じ rowid で入れる。戻り値は新しく入った件数
+    pub fn insert_rows(&self, rows: &[PlayRow]) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut inserted = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO play_log (rowid, source, played_at, artist, track, spotify_id, ms_played)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for r in rows {
+                inserted += stmt.execute(params![
+                    r.rowid,
+                    r.source,
+                    r.played_at,
+                    r.artist,
+                    r.track,
+                    r.spotify_id,
+                    r.ms_played
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// 再生ログを空にする（写しがサーバーと食い違っていたときに取り直す前）
+    pub fn clear(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM play_log", [])?;
+        Ok(())
     }
 
     /// TrackData の (artist, track) ごとの再生回数。再生の無い曲は入らない
@@ -617,6 +686,55 @@ mod tests {
 
     fn key(artist: &str, title: &str) -> TrackKey {
         (artist.to_string(), title.to_string())
+    }
+
+    fn row(rowid: i64, at: i64) -> PlayRow {
+        PlayRow {
+            rowid,
+            source: SOURCE_LISTENBRAINZ.to_string(),
+            played_at: at,
+            artist: "IVE".to_string(),
+            track: "LOVE DIVE".to_string(),
+            spotify_id: None,
+            ms_played: None,
+        }
+    }
+
+    #[test]
+    fn replica_gets_rows_after_its_last_rowid_with_the_same_rowids() {
+        let server = PlayDb::open(":memory:").unwrap();
+        server.insert_listenbrainz(&[scrobble(100, "IVE", "LOVE DIVE"), scrobble(200, "IVE", "LOVE DIVE")]).unwrap();
+        let replica = PlayDb::open(":memory:").unwrap();
+
+        let rows = server.rows_after(0, 10).unwrap();
+        assert_eq!(rows.iter().map(|r| r.rowid).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(replica.insert_rows(&rows).unwrap(), 2);
+
+        server.insert_listenbrainz(&[scrobble(300, "IVE", "LOVE DIVE")]).unwrap();
+        let (count, max) = replica.version().unwrap();
+        assert_eq!(server.count_upto(max).unwrap(), count);
+        let rows = server.rows_after(max, 10).unwrap();
+        assert_eq!(rows, vec![PlayRow { played_at: 300, ..row(3, 0) }]);
+        replica.insert_rows(&rows).unwrap();
+        assert_eq!(replica.version().unwrap(), server.version().unwrap());
+        // 同じ行を2度入れても増えない
+        assert_eq!(replica.insert_rows(&rows).unwrap(), 0);
+    }
+
+    #[test]
+    fn rows_after_pages_by_limit_and_count_upto_spots_a_diverged_replica() {
+        let server = PlayDb::open(":memory:").unwrap();
+        server.insert_rows(&[row(1, 1), row(2, 2), row(3, 3)]).unwrap();
+        assert_eq!(server.rows_after(0, 2).unwrap(), vec![row(1, 1), row(2, 2)]);
+        assert_eq!(server.rows_after(2, 2).unwrap(), vec![row(3, 3)]);
+
+        // 手元に、サーバーに無い行がある（写したあとに手元で ListenBrainz を取り込んだなど）
+        let replica = PlayDb::open(":memory:").unwrap();
+        replica.insert_rows(&[row(1, 1), row(2, 2), row(3, 3), row(4, 4)]).unwrap();
+        let (count, max) = replica.version().unwrap();
+        assert_ne!(server.count_upto(max).unwrap(), count);
+        replica.clear().unwrap();
+        assert_eq!(replica.version().unwrap(), (0, 0));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use kpop_tui::{backfill, db, models, plays, tui};
+use kpop_tui::{backfill, data_dir, db, models, plays, sync, tui};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use db::Database;
 use models::Config;
 use plays::PlayDb;
+use sync::{Remote, Store};
 use tui::{app::App, input::{finish_auto_add_bpm, finish_auto_add_scan, handle_key, process_auto_add_msg, process_bpm_result, process_scrape_result, tick_bpm_pending, quiz_auto_play}, ui::draw};
 
 fn main() -> Result<()> {
@@ -22,13 +23,35 @@ fn main() -> Result<()> {
     let config_path = get_config_path();
     let config = load_or_create_config(&config_path)?;
 
-    // データベースのパス
-    let db_path = get_data_dir().join(&config.database.path);
-    let db = Database::open(&db_path)?;
-    let play_db = PlayDb::open(get_data_dir().join("plays.db"))?;
+    // データベースのパス。[server] があれば kpop.db・plays.db はサーバーの写しになる
+    let db_path = data_dir().join(&config.database.path);
+    let remote = config.server().map(|s| Remote::new(&s.url, &s.token)).transpose()?;
+    let db = Store::open(&db_path, remote)?;
+    let play_db = PlayDb::open(data_dir().join("plays.db"))?;
+
+    let args: Vec<String> = std::env::args().collect();
+
+    // 書き込む CLI は DB の正があるところで動かす（写しに書いてもサーバーには届かず、次の同期で消える）
+    const WRITE_COMMANDS: [&str; 7] = [
+        "--import-credit",
+        "--import-track",
+        "--import-artist",
+        "--import-writer",
+        "--backfill-genius-ids",
+        "--import-spotify-history",
+        "--sync-listenbrainz",
+    ];
+    if let (Some(remote), Some(cmd)) = (db.remote(), args.get(1).filter(|a| WRITE_COMMANDS.contains(&a.as_str()))) {
+        anyhow::bail!(
+            "This kpop-tui uses the database on {} ([server] in config.toml). \
+             Run {} on the server instead: KPOP_DATA_DIR=<server data dir> kpop-tui {} ...",
+            remote.url(),
+            cmd,
+            cmd
+        );
+    }
 
     // CSVインポートモード
-    let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--import-credit" {
         let count = db.import_credits_from_csv(&args[2])?;
         println!("Imported {} credit records.", count);
@@ -88,7 +111,7 @@ fn main() -> Result<()> {
     // CSVエクスポートモード
     if args.len() >= 2 && args[1] == "--export" {
         let dir = if args.len() >= 3 { &args[2] } else { "backup" };
-        let export_dir = get_data_dir().join(dir);
+        let export_dir = data_dir().join(dir);
         std::fs::create_dir_all(&export_dir)?;
         let counts = db.export_all_csv(&export_dir)?;
         println!("Exported to {}:", export_dir.display());
@@ -124,8 +147,13 @@ fn main() -> Result<()> {
         eprintln!("Error: {}", e);
     }
 
+    // バックアップはサーバー側で取る（手元の kpop.db は写し）
+    if app.db.remote().is_some() {
+        return Ok(());
+    }
+
     // 終了時に自動バックアップ
-    let backup_dir = get_data_dir().join("backup");
+    let backup_dir = data_dir().join("backup");
     if let Err(e) = std::fs::create_dir_all(&backup_dir)
         .map_err(anyhow::Error::from)
         .and_then(|_| app.db.export_all_csv(&backup_dir))
@@ -134,7 +162,7 @@ fn main() -> Result<()> {
     }
 
     // 終了時にSQLダンプをkpop-tui-dataリポジトリへpush（変更があるときのみ）
-    let backup_script = get_data_dir().join("scripts").join("backup-data.sh");
+    let backup_script = data_dir().join("scripts").join("backup-data.sh");
     if backup_script.exists() {
         match std::process::Command::new(&backup_script)
             .env("KPOP_DB", &db_path)
@@ -280,7 +308,10 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
             }
         }
 
-        // ListenBrainz の同期（間隔が空いていれば開始し、終わっていれば取り込む）
+        // サーバーから変わった分を写す（[server] があるときだけ）
+        app.tick_server_sync();
+
+        // ListenBrainz の同期（間隔が空いていれば開始し、終わっていれば取り込む。サーバーにつないでいればしない）
         app.maybe_start_listenbrainz_sync();
         if let Some(rx) = app.listenbrainz_rx.take() {
             match rx.try_recv() {
@@ -336,17 +367,9 @@ fn print_play_summary(db: &Database, play_db: &PlayDb) -> Result<()> {
     Ok(())
 }
 
-/// データディレクトリを取得
-fn get_data_dir() -> PathBuf {
-    // ~/ssd/tui/kpop-tui/
-    dirs::home_dir()
-        .map(|h| h.join("ssd").join("tui").join("kpop-tui"))
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
 /// 設定ファイルのパスを取得
 fn get_config_path() -> PathBuf {
-    get_data_dir().join("config.toml")
+    data_dir().join("config.toml")
 }
 
 /// 設定ファイルを読み込むか作成
