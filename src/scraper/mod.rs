@@ -653,6 +653,30 @@ pub fn fetch_alternate_names(api: &GeniusApi, artist_id: u64) -> Result<Vec<Stri
         .collect())
 }
 
+/// アーティストが Genius に登録している Instagram のユーザー名。無ければ None
+pub fn fetch_artist_instagram(api: &GeniusApi, artist_id: u64) -> Result<Option<String>> {
+    let resp = api.get(&format!("/artists/{}", artist_id), &[])?;
+    Ok(resp["artist"]["instagram_name"].as_str().and_then(instagram_handle))
+}
+
+/// Genius の instagram_name を Instagram のユーザー名にそろえる。
+/// たまに "@name" や URL で入っているので外し、使えない文字が残るものは捨てる
+fn instagram_handle(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let s = match s.find("instagram.com/") {
+        Some(i) => s[i + "instagram.com/".len()..].split(['/', '?', '#']).next().unwrap_or(""),
+        None => s,
+    };
+    let s = s.trim_start_matches('@');
+    let valid = !s.is_empty()
+        && s.len() <= 30
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..");
+    valid.then(|| s.to_string())
+}
+
 /// 名前から Genius のアーティストページの URL 末尾を組み立てる（"Ido (DEU)" → "Ido-deu"）
 fn artist_slug(name: &str) -> String {
     let ascii: String = fold_accents(name)
@@ -1376,6 +1400,18 @@ mod genius_id_tests {
         assert_eq!(artist_slug("J.Y. Park"), "Jy-park");
         assert_eq!(artist_slug("조우찬 (WooChan)"), "Woochan");
         assert_eq!(artist_slug("해원"), "");
+    }
+
+    #[test]
+    fn instagram_handle_from_genius() {
+        assert_eq!(instagram_handle("lyricist_danke").as_deref(), Some("lyricist_danke"));
+        assert_eq!(instagram_handle(" @eden_yh ").as_deref(), Some("eden_yh"));
+        assert_eq!(instagram_handle("https://www.instagram.com/hitmanb72/?hl=ko").as_deref(), Some("hitmanb72"));
+        assert_eq!(instagram_handle("instagram.com/ryan.s.jhun").as_deref(), Some("ryan.s.jhun"));
+        assert_eq!(instagram_handle(""), None);
+        assert_eq!(instagram_handle("two words"), None);
+        assert_eq!(instagram_handle("../embed"), None);
+        assert_eq!(instagram_handle(".."), None);
     }
 
     #[test]

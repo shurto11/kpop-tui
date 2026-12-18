@@ -31,6 +31,7 @@ use kpop_tui::db::Database;
 use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
+use kpop_tui::scraper::GeniusApi;
 use kpop_tui::sync::{self, Op, OpResponse, PlaysPage};
 
 /// ListenBrainz を見に行く間隔（TUI がやっていたのと同じ）
@@ -51,6 +52,11 @@ struct AppState {
     /// Spotify oEmbed のサムネイルURLキャッシュ。
     /// 失敗（None）も一定時間は覚えておき、ネットワーク断のときに毎回待たされないようにする。
     art_cache: Mutex<HashMap<String, (Option<String>, Instant)>>,
+    /// Genius 公式 API（[genius] access_token があるときだけ）。作家の Instagram を引くのに使う
+    genius: Option<Arc<GeniusApi>>,
+    /// Genius artist ID → Instagram のユーザー名（登録が無ければ None）。
+    /// 引けなかったとき（Err）は引こうとした時刻を ART_FAILURE_TTL の間だけ覚える
+    instagram_cache: Mutex<HashMap<u64, std::result::Result<Option<String>, Instant>>>,
     /// 再生ログ。DB の正を持つときは必ずある。読み取り専用のときは plays.db があれば開く
     plays: Option<Mutex<PlayDb>>,
     /// 曲ごとの再生回数と、数えたときの PlayDb::counts_key。
@@ -284,9 +290,21 @@ async fn main() -> Result<()> {
     };
     let serves_sync = sync.is_some();
 
+    // reqwest::blocking のクライアントは tokio のワーカー上で作れないので専用スレッドで作る
+    let genius_config = config.clone();
+    let genius = match tokio::task::spawn_blocking(move || GeniusApi::new(&genius_config)).await? {
+        Ok(api) => Some(Arc::new(api)),
+        Err(_) => {
+            println!("  [genius] access_token が無いので、作家の Instagram は出さない");
+            None
+        }
+    };
+
     let state: Shared = Arc::new(AppState {
         db: Mutex::new(db),
         art_cache: Mutex::new(HashMap::new()),
+        genius,
+        instagram_cache: Mutex::new(HashMap::new()),
         plays: plays.map(Mutex::new),
         play_counts: Mutex::new(None),
         sync,
@@ -304,6 +322,7 @@ async fn main() -> Result<()> {
         .route("/api/view/writers", get(api_view_writers))
         .route("/api/writer-names", get(api_writer_names))
         .route("/api/search/writer", get(api_search_writer))
+        .route("/api/writer/instagram", get(api_writer_instagram))
         .route("/api/search/track", get(api_search_track))
         .route("/api/suggest/writers", get(api_suggest_writers))
         .route("/api/suggest/artists", get(api_suggest_artists))
@@ -555,6 +574,78 @@ fn stat_row(role: &str, count: i64, ranks: &HashMap<String, i64>) -> StatRow {
         count,
         rank: ranks.get(role).copied().unwrap_or(0),
     }
+}
+
+// ========== 作家の Instagram ==========
+
+#[derive(Serialize)]
+struct InstagramResult {
+    /// Instagram のユーザー名。Genius に登録が無い・引けないときは None
+    handle: Option<String>,
+}
+
+/// 作家の Instagram のユーザー名を Genius から引く。
+/// 本名義に Genius ID が無い・Instagram が無いときは Aka の名前の ID も順に見る
+async fn api_writer_instagram(
+    State(st): State<Shared>,
+    Query(q): Query<NameQuery>,
+) -> ApiResult<InstagramResult> {
+    let Some(api) = st.genius.clone() else {
+        return Ok(Json(InstagramResult { handle: None }));
+    };
+    if q.name.is_empty() {
+        return Ok(Json(InstagramResult { handle: None }));
+    }
+
+    let ids: Vec<u64> = {
+        let db = st.db.lock().unwrap();
+        let primary = db.get_primary_name(&q.name)?;
+        let aliases = db.get_aliases_for_writer(&primary).unwrap_or_default();
+        let genius_ids = db.get_writer_genius_map()?;
+        let mut ids = Vec::new();
+        for name in std::iter::once(&primary).chain(&aliases) {
+            if let Some(&id) = genius_ids.get(name) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    };
+
+    for id in ids {
+        if let Some(handle) = instagram_for(&st, &api, id).await {
+            return Ok(Json(InstagramResult { handle: Some(handle) }));
+        }
+    }
+    Ok(Json(InstagramResult { handle: None }))
+}
+
+/// Genius artist ID の Instagram。引けたもの（登録が無いことも含む）は恒久キャッシュ、失敗は5分だけキャッシュ
+async fn instagram_for(st: &Shared, api: &Arc<GeniusApi>, id: u64) -> Option<String> {
+    match st.instagram_cache.lock().unwrap().get(&id) {
+        Some(Ok(handle)) => return handle.clone(),
+        Some(Err(at)) if at.elapsed() < ART_FAILURE_TTL => return None,
+        _ => {}
+    }
+
+    // reqwest::blocking は tokio ワーカースレッド上で呼べないので専用スレッドに逃がす
+    let api = api.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kpop_tui::scraper::fetch_artist_instagram(&api, id).map_err(|e| e.to_string()));
+    });
+    let result = rx.await.unwrap_or_else(|_| Err("lookup thread died".to_string()));
+
+    let entry = match &result {
+        Ok(handle) => Ok(handle.clone()),
+        Err(e) => {
+            eprintln!("  [genius] artist {} の Instagram を引けなかった: {}", id, e);
+            Err(Instant::now())
+        }
+    };
+    st.instagram_cache.lock().unwrap().insert(id, entry);
+    result.ok().flatten()
 }
 
 // ========== Ranking ==========

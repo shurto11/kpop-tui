@@ -627,11 +627,10 @@ async function screenWriterResult(name) {
     add('Debut', wd.debut);
     add('Memo', wd.memo);
   }
-  const writerPanel = panel(
-    'Writer Data',
-    null,
-    el('div', { class: 'panel-body' }, wd || d.aliases.length ? dl : el('span', { class: 'faint', text: 'No writer data registered' }))
+  const writerBody = el('div', { class: 'panel-body' },
+    wd || d.aliases.length ? dl : el('span', { class: 'faint', text: 'No writer data registered' })
   );
+  const writerPanel = panel('Writer Data', null, writerBody);
 
   // Statistics
   const statTable = el('table', null,
@@ -685,15 +684,100 @@ async function screenWriterResult(name) {
     ]
   );
 
+  // Instagram の埋め込みは開いたときだけここに入れる
+  const igSlot = el('div', { class: 'ig-slot' });
+
   setContent(
     el('div', { class: 'song-head' },
       el('span', { class: 'label', text: 'Writer' }),
       el('span', { class: 'artist', text: d.name })
     ),
     el('div', { class: 'grid grid-3' }, writerPanel, statsPanel, yearlyPanel),
+    igSlot,
     panel('Songs', d.songs.length, songsTable)
   );
+
+  // Genius を引くので少し待つことがある。画面は先に出しておく
+  api('/api/writer/instagram', { name: d.name })
+    .then((r) => {
+      if (!r.handle) return;
+      dl.append(el('dt', { text: 'Instagram' }), el('dd', null, instagramControls(r.handle, igSlot)));
+      writerBody.replaceChildren(dl);
+    })
+    .catch(() => {});
 }
+
+/* ========== 作家の Instagram ========== */
+
+const IG_OPEN_KEY = 'kpop.instagramOpen';
+
+/** 前回 Posts を開いたままにしていたか */
+function instagramOpen() {
+  try { return localStorage.getItem(IG_OPEN_KEY) === '1'; } catch (_) { return false; }
+}
+
+function setInstagramOpen(open) {
+  try { localStorage.setItem(IG_OPEN_KEY, open ? '1' : '0'); } catch (_) {}
+}
+
+/**
+ * Writer Data の Instagram 行: プロフィールへのリンクと、最近の投稿を開閉するボタン。
+ * 埋め込みは開いたときに初めて作る（それまで instagram.com には何も送らない）
+ */
+function instagramControls(handle, slot) {
+  const url = `https://www.instagram.com/${encodeURIComponent(handle)}/`;
+  const toggle = el('button', { type: 'button', class: 'ig-toggle' });
+  const render = (open) => {
+    toggle.textContent = open ? '▾ Posts' : '▸ Posts';
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) slot.replaceChildren(instagramPanel(handle, url));
+    else slot.replaceChildren();
+  };
+  toggle.addEventListener('click', () => {
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    setInstagramOpen(open);
+    render(open);
+  });
+  render(instagramOpen());
+  return [
+    // 列が狭いので、折り返すなら "_" "." のあとで（"@lyricist_" / "danke ↗"）
+    el('a', { class: 'ig-link', href: url, target: '_blank', rel: 'noopener noreferrer' },
+      `@${handle}`.split(/(?<=[_.])/).flatMap((part, i) => (i ? [el('wbr'), part] : [part])),
+      ' ↗'
+    ),
+    ' ',
+    toggle,
+  ];
+}
+
+function instagramPanel(handle, url) {
+  // 高さは埋め込みが知らせてくる（MEASURE）。届くまでは幅から見積もる（ヘッダー + 3×2 のグリッド）
+  const frame = el('iframe', {
+    class: 'ig-embed',
+    src: `${url}embed/`,
+    title: `@${handle} on Instagram`,
+    scrolling: 'no',
+    allowtransparency: 'true',
+  });
+  requestAnimationFrame(() => {
+    const w = frame.clientWidth || 400;
+    if (!frame.style.height) frame.style.height = `${Math.round((w * 2) / 3 + 190)}px`;
+  });
+  return panel('Instagram', null, el('div', { class: 'panel-body' }, frame), 'ig-panel');
+}
+
+// 埋め込み（instagram.com/<user>/embed/）は中身の高さを postMessage で知らせてくる。
+// 公式の embed.js も同じものを見て iframe の高さを合わせている
+window.addEventListener('message', (e) => {
+  if (e.origin !== 'https://www.instagram.com') return;
+  let msg;
+  try { msg = typeof e.data === 'string' ? JSON.parse(e.data) : e.data; } catch (_) { return; }
+  const h = msg && msg.type === 'MEASURE' && msg.details && msg.details.height;
+  if (!(h > 0)) return;
+  for (const frame of document.querySelectorAll('iframe.ig-embed')) {
+    if (frame.contentWindow === e.source) frame.style.height = `${h}px`;
+  }
+});
 
 /* ========== 画面: View ========== */
 

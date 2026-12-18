@@ -57,7 +57,7 @@ KPOP_WEB_ADDR=100.119.188.59:8787 cargo run --release --bin kpop-web
 | `#/` | Today's Drops（TUIのMainMenuと同じ選曲ロジック）+ TrackData + Around-The-Day Drops + Credits |
 | `#/search/writer` | Writer検索（前方一致サジェスト） |
 | `#/search/track` | 曲検索（Artist → Track のサジェスト） |
-| `#/writer/<name>` | Writer検索結果（WriterData / Statistics+Rank（`plays` 行付き）/ 年別グラフ / 曲リスト（Plays 列付き）） |
+| `#/writer/<name>` | Writer検索結果（WriterData（Instagram 付き）/ Statistics+Rank（`plays` 行付き）/ 年別グラフ / 曲リスト（Plays 列付き）） |
 | `#/song/<artist>/<track>` | 曲検索結果（Home の内容 + Plays 枠） |
 | `#/view/log` | 入力順（新しい順） |
 | `#/view/credits` | CreditData（Artist順・日付順） |
@@ -78,6 +78,14 @@ TUI に合わせているところ:
 - **Ranking > Writer**: 曲数 / 再生回数と Role の絞り込みはチップで切り替える。並べていない方の順位と、
   いちばん再生した曲（Top Track）も出す。WriterData を登録した作家は太字。
 
+ブラウザ版だけのもの:
+
+- **作家の Instagram**: Writer検索結果の Writer Data に、Genius に登録されている Instagram へのリンクを出す。
+  「▸ Posts」を押すと、プロフィールの埋め込み（`instagram.com/<user>/embed/`。最新6投稿）を Songs の上に開く。
+  開いたままにしたかはブラウザに覚えておく。押すまでは instagram.com に何も送らない。
+  ユーザー名は本名義、無ければ Aka の名前の Genius artist ID から引く（`writer_genius` に ID がある作家だけ）。
+  サーバーの config.toml に `[genius] access_token` が無いと出ない。
+
 ## API
 
 | エンドポイント | 返すもの |
@@ -88,6 +96,7 @@ TUI に合わせているところ:
 | `GET /api/view/{log,credits,tracks,artists,writers}` | 各テーブル（tracks は `?filter=soty\|aoty`、各曲に `plays`） |
 | `GET /api/ranking/writers?by=songs\|plays&role=` | Ranking > Writer の並び（`songs_rank` / `plays_rank` / `top` / `known`） |
 | `GET /api/suggest/{writers,artists,tracks}?q=&artist=` | 入力補完 |
+| `GET /api/writer/instagram?name=` | 作家の Instagram のユーザー名 `handle`（Genius の `instagram_name`。無ければ null。結果をキャッシュ） |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
 
 TUI との同期用（`[web] token` があるときだけ。`Authorization: Bearer <token>` が要る）:
