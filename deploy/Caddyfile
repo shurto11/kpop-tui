@@ -1,0 +1,21 @@
+# dynabook の Caddy。kpop-web を https://kpop.yoshu.닷넷/（= kpop.yoshu.xn--t60b56a）で tailnet 内に出す。
+# ~/.config/caddy/Caddyfile に置く。置き方は README の「サーバー（dynabook）」。
+#
+#   端末 → tailscaled :443（tailscale serve --tcp=443 で TLS ごと素通し）→ Caddy 127.0.0.1:8789 → kpop-web 127.0.0.1:8788
+#
+# kpop.yoshu.닷넷 は dynabook の tailnet IP を指す A レコード（Cloudflare で DNS only）なので、
+# 名前は誰でも引けても、届くのは Tailscale につないだ端末だけ。
+# 証明書は Let's Encrypt から DNS-01 で取る。Cloudflare の API トークン（Zone Read + DNS Write、
+# yoshu.닷넷 だけ）は ~/.config/caddy/cloudflare.env に CF_API_TOKEN=... で置き、caddy.service が読む。
+{
+	# 80 番で HTTP→HTTPS の転送を待ち受けない（tailnet の外からは来ないし、80 番は sudo が要る）
+	auto_https disable_redirects
+}
+
+https://kpop.yoshu.xn--t60b56a:8789 {
+	bind 127.0.0.1
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	reverse_proxy 127.0.0.1:8788
+}

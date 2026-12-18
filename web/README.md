@@ -5,7 +5,7 @@
 
 ふだんは dynabook で DB の正を持つサーバーとして動いている（`config.toml` に `[web] token` があるとき）。
 そのときは kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（`/api/sync/*`）も受け付ける。
-置き方は [README の「サーバー（dynabook）」](../README.md#サーバーdynabook)。公開先は `https://dynabook.tail03bd8e.ts.net:8788/`。
+置き方は [README の「サーバー（dynabook）」](../README.md#サーバーdynabook)。公開先は `https://kpop.yoshu.닷넷/`（tailnet 内だけ。`https://dynabook.tail03bd8e.ts.net:8788/` でも開ける）。
 
 ## 構成
 

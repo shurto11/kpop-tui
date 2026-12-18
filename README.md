@@ -310,7 +310,10 @@ DB（kpop.db・plays.db）は自宅の dynabook に置き、`kpop-web` が持つ
 | `~/kpop-tui-data/` | SQL ダンプを push するリポジトリ |
 | `kpop-web.service` | systemd user service。`127.0.0.1:8788` で待ち受ける |
 | `kpop-backup.timer` | 1時間ごとに `backup-data.sh` を回す |
-| `tailscale serve` | `https://dynabook.tail03bd8e.ts.net:8788` → `127.0.0.1:8788` |
+| `caddy.service` | systemd user service。`https://kpop.yoshu.닷넷/` の HTTPS を `127.0.0.1:8789` で受け、`127.0.0.1:8788` へ渡す |
+| `~/.config/caddy/` | `Caddyfile`（`deploy/Caddyfile` の写し）・`cloudflare.env`（Cloudflare の API トークン） |
+| `tailscale serve` | `https://dynabook.tail03bd8e.ts.net:8788` → `127.0.0.1:8788`（TUI の同期先） |
+| `tailscale serve --tcp=443` | tailnet の 443 → `127.0.0.1:8789`（Caddy。TLS ごと素通し） |
 
 入れ替えは開発機から:
 
@@ -326,6 +329,24 @@ DB（kpop.db・plays.db）は自宅の dynabook に置き、`kpop-web` が持つ
    `config.toml` も写し、`[web] token` を足す（`[server]` は書かない）。
 3. `./scripts/deploy.sh` を実行し、サーバーで `tailscale serve --bg --https=8788 http://127.0.0.1:8788`。
 4. 開発機の `config.toml` に `[server]` を足す。手元の kpop.db・plays.db はそのまま写しになる。
+
+`https://kpop.yoshu.닷넷/`（= `kpop.yoshu.xn--t60b56a`）で開けるようにするとき（一度だけ）:
+
+`kpop.yoshu.닷넷` は dynabook の tailnet IP を指すだけなので、名前は誰でも引けても、届くのは Tailscale につないだ端末だけ。
+`tailscale serve` は `*.ts.net` の証明書しか持てないので、証明書は Caddy が Let's Encrypt から DNS-01 で取る。
+
+1. Cloudflare で API トークンを作る。ゾーンポリシーは `Zone Read` と `DNS Write`、対象は `yoshu.닷넷` だけ、期限は付けない
+   （Caddy が約60日ごとにこのトークンで証明書を更新する）。サーバーで `install -d -m 700 ~/.config/caddy` し、
+   `vim ~/.config/caddy/cloudflare.env` で `CF_API_TOKEN=<トークン>` の1行を書いて `chmod 600`。
+2. Cloudflare の DNS に `kpop` の A レコードを足す。値は dynabook の tailnet IP（`100.85.213.75`）、Proxy は切る（DNS only）。
+3. caddy-dns/cloudflare 入りの Caddy を `~/.local/opt/caddy/caddy` に置く
+   （`curl -L -o caddy 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com/caddy-dns/cloudflare'`）。
+4. `deploy/Caddyfile` を `~/.config/caddy/Caddyfile` に、`deploy/caddy.service` を `~/.config/systemd/user/` に写し、
+   `systemctl --user enable --now caddy`。
+5. `tailscale serve --bg --tcp=443 tcp://127.0.0.1:8789`。
+
+証明書を取ったあと、確認用の TXT レコード `_acme-challenge.kpop` が Cloudflare に残ることがある（Caddy が消し損ねる）。
+残っていても害はないが、気になれば消してよい。
 
 ## バックアップ
 
@@ -354,7 +375,8 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 ## ブラウザ版（kpop-web）
 
 サーバーの `kpop-web` がブラウザ版も配る。tailnet 内の端末（スマホなど）から
-`https://dynabook.tail03bd8e.ts.net:8788/` を開くと、閲覧・検索できる（書き込みは TUI だけ）。
+`https://kpop.yoshu.닷넷/` を開くと、閲覧・検索できる（書き込みは TUI だけ）。
+`https://dynabook.tail03bd8e.ts.net:8788/` でも同じものが開ける。
 再生回数（TrackData の Plays 列・曲検索の Plays 枠・WriterSearch の `plays` 行）と Ranking > Writer も TUI と同じように見られる。
 Writer の画面では、作家の Instagram（Genius に登録があるもの）へのリンクと最近の投稿の埋め込みも見られる（ブラウザ版だけ）。
 

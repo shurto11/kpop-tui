@@ -1,0 +1,16 @@
+# Caddy（kpop.yoshu.닷넷 の HTTPS）の systemd user service。~/.config/systemd/user/ に置く。
+# 本体は ~/.local/opt/caddy/caddy（caddy-dns/cloudflare 入りのビルド）、設定は ~/.config/caddy/Caddyfile。
+# 証明書などは ~/.local/share/caddy に溜まる。
+[Unit]
+Description=Caddy (HTTPS for kpop.yoshu.xn--t60b56a on the tailnet)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/caddy/cloudflare.env
+ExecStart=%h/.local/opt/caddy/caddy run --config %h/.config/caddy/Caddyfile --adapter caddyfile
+ExecReload=%h/.local/opt/caddy/caddy reload --config %h/.config/caddy/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
