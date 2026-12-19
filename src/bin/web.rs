@@ -8,6 +8,9 @@
 //! kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（/api/sync/*）を受け付け、
 //! ListenBrainz の再生も取り込む。token が無ければ kpop.db を読み取り専用で開くだけ
 //! （plays.db があれば再生回数も読み取り専用で出す）。
+//!
+//! DB の正を持ち、`[web] edit_token` もあれば、ブラウザから曲の説明とクレジットを書き込める（/api/edit/*）。
+//! 書き込みは JSON だけを受け付け、edit_token を Bearer で要る（別サイトからの書き込みを二重に防ぐ）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -22,13 +25,14 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 
+use kpop_tui::credit_text;
 use kpop_tui::db::Database;
-use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, WriterData};
+use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, TrackNote, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::scraper::GeniusApi;
@@ -64,6 +68,8 @@ struct AppState {
     play_counts: Mutex<Option<(u64, PlayCounts)>>,
     /// DB の正を持つとき（[web] token があるとき）だけ
     sync: Option<SyncState>,
+    /// ブラウザから書き込むときの token（DB の正を持ち、[web] edit_token があるときだけ）
+    edit_token: Option<String>,
 }
 
 /// TUI との同期に使うもの
@@ -134,6 +140,10 @@ struct SongDetail {
     found: bool,
     /// 月ごとの再生回数（"YYYY-MM" → 回数）。曲検索だけ（TUI の SearchTrack の Plays 枠）。Home では null
     monthly_plays: Option<BTreeMap<String, i64>>,
+    /// 曲の説明とクレジットの原文
+    note: Option<TrackNote>,
+    /// ブラウザから書き込めるか（[web] edit_token があるか）
+    editable: bool,
 }
 
 /// TrackData に再生回数を足したもの（View > TrackData の Plays 列）
@@ -289,6 +299,8 @@ async fn main() -> Result<()> {
         }
     };
     let serves_sync = sync.is_some();
+    let edit_token = config.web_edit_token().map(str::to_string);
+    let serves_edit = edit_token.is_some();
 
     // reqwest::blocking のクライアントは tokio のワーカー上で作れないので専用スレッドで作る
     let genius_config = config.clone();
@@ -308,6 +320,7 @@ async fn main() -> Result<()> {
         plays: plays.map(Mutex::new),
         play_counts: Mutex::new(None),
         sync,
+        edit_token,
     });
 
     let app = Router::new()
@@ -333,6 +346,10 @@ async fn main() -> Result<()> {
         .route(sync::PATH_STATE, get(api_sync_state))
         .route(sync::PATH_SNAPSHOT, get(api_sync_snapshot))
         .route(sync::PATH_PLAYS, get(api_sync_plays))
+        .route("/api/edit/check", get(api_edit_check))
+        .route("/api/edit/note", put(api_edit_note))
+        .route("/api/edit/credits/preview", post(api_edit_credits_preview))
+        .route("/api/edit/credits", put(api_edit_credits))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
@@ -347,6 +364,9 @@ async fn main() -> Result<()> {
         db_path.display(),
         if serves_sync { "read-write, TUI sync enabled" } else { "read-only" }
     );
+    if serves_edit {
+        println!("  browser edits enabled ([web] edit_token)");
+    }
     println!("  tailnet:  tailscale serve --bg {}", addr.port());
 
     axum::serve(listener, app).await?;
@@ -809,15 +829,18 @@ fn empty_detail(artist: String, track: String) -> SongDetail {
         is_random_fallback: false,
         found: false,
         monthly_plays: None,
+        note: None,
+        editable: false,
     }
 }
 
 /// with_plays なら月ごとの再生回数（Plays 枠）も数える
 async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: bool) -> Result<SongDetail> {
     // DBロックはこのブロック内で閉じる（await をまたがせない）
-    let (credits, track_data, artist_label, around_day, known_writers, all_tracks) = {
+    let (credits, track_data, artist_label, around_day, known_writers, all_tracks, note) = {
         let db = st.db.lock().unwrap();
         let credits = db.search_song(artist, track)?;
+        let note = db.get_track_note(artist, track)?;
         let track_data = db.get_song_add(artist, track).unwrap_or(None);
         let artist_label = db.get_artist(artist).ok().flatten().and_then(|a| a.label);
         let around_day = around_day_groups(&db, artist, track, credits.first());
@@ -832,7 +855,7 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: b
             .collect();
         let all_tracks = if with_plays { Some(db.get_all_track_data()?) } else { None };
 
-        (credits, track_data, artist_label, around_day, known_writers, all_tracks)
+        (credits, track_data, artist_label, around_day, known_writers, all_tracks, note)
     };
 
     // 突き合わせは再生回数と同じ（TrackData の全曲を渡す）。再生ログが無ければ空
@@ -864,6 +887,8 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: b
         is_random_fallback: false,
         found,
         monthly_plays,
+        note,
+        editable: st.edit_token.is_some(),
     })
 }
 
@@ -917,16 +942,23 @@ fn authorize<'a>(st: &'a AppState, headers: &HeaderMap) -> std::result::Result<&
     let Some(sync) = st.sync.as_ref() else {
         return Err(StatusCode::NOT_FOUND.into_response());
     };
-    let given = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    if given == Some(sync.token.as_str()) {
+    if bearer(headers) == Some(sync.token.as_str()) {
         Ok(sync)
     } else {
-        let body = Json(serde_json::json!({ "error": "unauthorized" }));
-        Err((StatusCode::UNAUTHORIZED, body).into_response())
+        Err(error_response(StatusCode::UNAUTHORIZED, "unauthorized"))
     }
+}
+
+/// Authorization: Bearer の token
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 /// TUI からの書き込み
@@ -1018,6 +1050,268 @@ async fn api_sync_plays(State(st): State<Shared>, headers: HeaderMap, Query(q): 
 fn sync_plays(st: &AppState) -> Result<std::sync::MutexGuard<'_, PlayDb>> {
     let plays = st.plays.as_ref().context("plays.db is not open")?;
     Ok(plays.lock().unwrap())
+}
+
+// ========== ブラウザからの書き込み（[web] edit_token があるときだけ） ==========
+//
+// どれも body は JSON だけ（axum の Json が Content-Type: application/json 以外を 415 で断る）。
+// 別サイトのページからは、ブラウザが JSON や Authorization ヘッダー付きの送信の前に
+// 送ってよいか確かめ（preflight）、kpop-web は CORS を許していないので本体は送られない。
+// そのうえで edit_token を Bearer で要る。
+
+/// 説明・クレジットの原文の長さの上限（文字数）
+const MAX_NOTE_CHARS: usize = 20_000;
+/// 1曲のクレジットの数の上限
+const MAX_CREDITS: usize = 200;
+/// 作家名の長さの上限（文字数）
+const MAX_NAME_CHARS: usize = 200;
+
+/// /api/edit/* の入り口。ブラウザから書けない設定なら 404、token が合わなければ 401
+fn authorize_edit(st: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
+    let Some(token) = st.edit_token.as_deref() else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+    if bearer(headers) == Some(token) {
+        Ok(())
+    } else {
+        Err(error_response(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+}
+
+/// 曲が DB にあるか確かめる（無ければ 404）
+fn require_song(db: &Database, artist: &str, track: &str) -> std::result::Result<(), Response> {
+    match db.song_exists(artist, track) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(error_response(StatusCode::NOT_FOUND, "song not found")),
+        Err(e) => Err(AppError(e).into_response()),
+    }
+}
+
+/// 前後の空白を落とし、空なら None
+fn non_empty(s: &str) -> Option<&str> {
+    Some(s.trim()).filter(|s| !s.is_empty())
+}
+
+/// token が合っているか（ブラウザで token を覚えるときに確かめる）
+async fn api_edit_check(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    match authorize_edit(&st, &headers) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(denied) => denied,
+    }
+}
+
+#[derive(Deserialize)]
+struct EditNoteRequest {
+    artist: String,
+    track: String,
+    /// 空なら説明を消す
+    #[serde(default)]
+    description: String,
+}
+
+/// 曲の説明を書き換える。返すのは書き換えたあとの TrackNote（消えたら null）
+async fn api_edit_note(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<EditNoteRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    if req.description.chars().count() > MAX_NOTE_CHARS {
+        return error_response(StatusCode::BAD_REQUEST, "description is too long");
+    }
+    let db = st.db.lock().unwrap();
+    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
+        return denied;
+    }
+    let result = db
+        .set_track_description(&req.artist, &req.track, non_empty(&req.description))
+        .and_then(|_| db.get_track_note(&req.artist, &req.track));
+    match result {
+        Ok(note) => Json(note).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreditsPreviewRequest {
+    artist: String,
+    track: String,
+    text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RoleName {
+    role: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct PreviewLine {
+    text: String,
+    /// クレジットとして読み取った行か
+    read: bool,
+}
+
+#[derive(Serialize)]
+struct PreviewCredit {
+    role: String,
+    /// 貼った文章での書き方
+    written: String,
+    /// DB にある名前の候補（前に当てた名前 → 当たりの強い順）。空なら新しい作家
+    candidates: Vec<NameCandidate>,
+}
+
+#[derive(Serialize)]
+struct NameCandidate {
+    name: String,
+    songs: i64,
+    /// 前にこの書き方に当てた名前
+    learned: bool,
+}
+
+#[derive(Serialize)]
+struct CreditsPreview {
+    lines: Vec<PreviewLine>,
+    credits: Vec<PreviewCredit>,
+    /// 今 DB にあるその曲のクレジット（置き換えると消えるものを見せる）
+    current: Vec<RoleName>,
+}
+
+/// 貼ったクレジットを読み取って、DB の名前の候補と一緒に返す（書き込まない）
+async fn api_edit_credits_preview(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<CreditsPreviewRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    if req.text.chars().count() > MAX_NOTE_CHARS {
+        return error_response(StatusCode::BAD_REQUEST, "text is too long");
+    }
+    let lines = credit_text::parse(&req.text);
+    let read = credit_text::credits(&lines);
+
+    let db = st.db.lock().unwrap();
+    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
+        return denied;
+    }
+    let result = (|| -> Result<CreditsPreview> {
+        let known = db.credit_name_counts()?;
+        let learned = db.credit_name_map()?;
+        let current = db
+            .search_song(&req.artist, &req.track)?
+            .into_iter()
+            .map(|c| RoleName { role: c.role.unwrap_or_default(), name: c.name.unwrap_or_default() })
+            .collect();
+        Ok(CreditsPreview {
+            lines: lines
+                .iter()
+                .map(|l| PreviewLine { text: l.text.clone(), read: !l.credits.is_empty() })
+                .collect(),
+            credits: read
+                .into_iter()
+                .map(|(role, written)| PreviewCredit {
+                    role: role.to_string(),
+                    candidates: name_candidates(&written, &known, &learned),
+                    written,
+                })
+                .collect(),
+            current,
+        })
+    })();
+    match result {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+/// 貼った名前の候補。前に当てた名前があれば先頭に
+fn name_candidates(written: &str, known: &[(String, i64)], learned: &HashMap<String, String>) -> Vec<NameCandidate> {
+    let mut out: Vec<NameCandidate> = Vec::new();
+    if let Some(name) = learned.get(&credit_text::key(written)) {
+        let songs = known.iter().find(|(n, _)| n == name).map_or(0, |(_, songs)| *songs);
+        out.push(NameCandidate { name: name.clone(), songs, learned: true });
+    }
+    for m in credit_text::candidates(written, known) {
+        if !out.iter().any(|c| c.name == m.name) {
+            out.push(NameCandidate { name: m.name, songs: m.songs, learned: false });
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct EditCreditsRequest {
+    artist: String,
+    track: String,
+    /// 貼った原文（track_note に残す）
+    #[serde(default)]
+    text: String,
+    /// 確かめたあとのクレジット（名前は DB の名前に当てたもの）
+    credits: Vec<CreditPick>,
+}
+
+#[derive(Deserialize)]
+struct CreditPick {
+    role: String,
+    name: String,
+    /// 貼った文章での書き方。当て先をブラウザで選び直したときだけ送ってくる。あれば当てた名前を覚える
+    #[serde(default)]
+    written: String,
+}
+
+/// 曲のクレジットを置き換える
+async fn api_edit_credits(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<EditCreditsRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    if req.text.chars().count() > MAX_NOTE_CHARS {
+        return error_response(StatusCode::BAD_REQUEST, "text is too long");
+    }
+    // 全部消すのはここではさせない（曲が credit_data から消えてしまう）
+    if req.credits.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "no credits");
+    }
+    if req.credits.len() > MAX_CREDITS {
+        return error_response(StatusCode::BAD_REQUEST, "too many credits");
+    }
+    let mut credits = Vec::with_capacity(req.credits.len());
+    let mut learned = Vec::new();
+    for c in &req.credits {
+        if !ROLES.contains(&c.role.as_str()) {
+            return error_response(StatusCode::BAD_REQUEST, &format!("unknown role: {}", c.role));
+        }
+        let Some(name) = non_empty(&c.name) else {
+            return error_response(StatusCode::BAD_REQUEST, "empty name");
+        };
+        if name.chars().count() > MAX_NAME_CHARS {
+            return error_response(StatusCode::BAD_REQUEST, "name is too long");
+        }
+        credits.push((c.role.clone(), name.to_string()));
+        let written = credit_text::key(&c.written);
+        if !written.is_empty() && c.written.chars().count() <= MAX_NAME_CHARS {
+            learned.push((written, name.to_string()));
+        }
+    }
+
+    let db = st.db.lock().unwrap();
+    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
+        return denied;
+    }
+    let result = db
+        .replace_track_credits(&req.artist, &req.track, &credits, non_empty(&req.text))
+        .and_then(|_| db.remember_credit_names(&learned));
+    match result {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
 }
 
 /// ListenBrainz の再生を1分ごとに取り込む（TUI を閉じている間も）

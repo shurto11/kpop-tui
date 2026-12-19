@@ -36,6 +36,17 @@ impl CreditData {
     }
 }
 
+/// 曲の説明と、クレジットの原文（ブラウザ版で Melon などから貼ったもの）。曲ごとに1行
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackNote {
+    pub artist: String,
+    pub track: String,
+    pub description: Option<String>,
+    /// クレジット欄に貼った原文。これを読み取って credit_data を書き換える
+    pub credits_text: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 /// トラックデータ（曲ごとに1行）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackData {
@@ -234,6 +245,13 @@ impl Config {
     pub fn web_token(&self) -> Option<&str> {
         self.web.as_ref().map(|w| w.token.as_str()).filter(|t| !t.is_empty())
     }
+
+    /// ブラウザから書き込む（曲の説明・クレジットの編集）ときの token。
+    /// DB の正を持っていない（web_token が無い）・設定が無い・空なら None（ブラウザからは書けない）
+    pub fn web_edit_token(&self) -> Option<&str> {
+        self.web_token()?;
+        self.web.as_ref().map(|w| w.edit_token.as_str()).filter(|t| !t.is_empty())
+    }
 }
 
 /// TUI がつなぐサーバー
@@ -250,6 +268,10 @@ pub struct ServerConfig {
 pub struct WebConfig {
     /// TUI からの書き込み・同期に要る Bearer token。`openssl rand -hex 32` などで作る
     pub token: String,
+    /// ブラウザから曲の説明・クレジットを書き込むときの token（token とは別のもの）。
+    /// 空ならブラウザからは書けない
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edit_token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

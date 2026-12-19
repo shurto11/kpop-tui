@@ -115,10 +115,15 @@ function writerLink(name) {
   return `#/writer/${encodeURIComponent(name)}`;
 }
 
-function panel(title, count, body, extraClass) {
+/** action を渡すと見出しの右端に置く（編集ボタンなど） */
+function panel(title, count, body, extraClass, action) {
   const head = el('h2', { text: title });
   if (count !== null && count !== undefined) {
     head.append(' ', el('span', { class: 'count', text: `(${count})` }));
+  }
+  if (action) {
+    head.classList.add('with-action');
+    head.append(action);
   }
   return el('section', { class: `panel ${extraClass || ''}` }, head, body);
 }
@@ -333,21 +338,297 @@ function dropsPanel(d) {
   return panel('Around-The-Day Drops', null, box);
 }
 
-function creditsPanel(d) {
-  if (!d.credits.length) {
-    return panel('Credits', 0, el('div', { class: 'empty', text: 'クレジットが登録されていません' }));
-  }
+function creditsPanel(d, refresh) {
   const known = new Set(d.known_writers);
-  const table = dataTable(
-    [{ label: 'Role', cls: 'nowrap' }, { label: 'Name' }, { label: 'Count', cls: 'num nowrap' }],
-    d.credits,
-    (c) => [
-      { text: c.role || '', cls: roleClass(c.role) },
-      { text: c.name || '', href: c.name ? writerLink(c.name) : null, cls: known.has(c.name) ? 'known' : '' },
-      { text: c.count === null || c.count === undefined ? '' : String(c.count) },
-    ]
+  const table = d.credits.length
+    ? dataTable(
+      [{ label: 'Role', cls: 'nowrap' }, { label: 'Name' }, { label: 'Count', cls: 'num nowrap' }],
+      d.credits,
+      (c) => [
+        { text: c.role || '', cls: roleClass(c.role) },
+        { text: c.name || '', href: c.name ? writerLink(c.name) : null, cls: known.has(c.name) ? 'known' : '' },
+        { text: c.count === null || c.count === undefined ? '' : String(c.count) },
+      ]
+    )
+    : el('div', { class: 'empty', text: 'クレジットが登録されていません' });
+
+  // 編集中も今のクレジットは下に出したままにする
+  const editorSlot = el('div');
+  const editBtn = d.editable ? editButton() : null;
+  if (editBtn) {
+    const close = () => { editBtn.hidden = false; editorSlot.replaceChildren(); };
+    editBtn.addEventListener('click', () => {
+      editBtn.hidden = true;
+      withEditToken(editorSlot, () => editorSlot.replaceChildren(creditsEditor(d, refresh, close)), close);
+    });
+  }
+  return panel('Credits', d.credits.length, el('div', null, editorSlot, table), '', editBtn);
+}
+
+function descriptionPanel(d, refresh) {
+  const text = d.note && d.note.description;
+  if (!text && !d.editable) return null;
+  const view = text
+    ? el('div', { class: 'panel-body note-text', text })
+    : el('div', { class: 'empty', text: '説明はまだありません' });
+  const slot = el('div', null, view);
+  const editBtn = d.editable ? editButton() : null;
+  if (editBtn) {
+    const close = () => { editBtn.hidden = false; slot.replaceChildren(view); };
+    editBtn.addEventListener('click', () => {
+      editBtn.hidden = true;
+      withEditToken(slot, () => slot.replaceChildren(descriptionEditor(d, refresh, close)), close);
+    });
+  }
+  return panel('Description', null, slot, 'note-panel', editBtn);
+}
+
+/* ========== ブラウザからの書き込み（曲の説明・クレジット） ========== */
+
+const EDIT_TOKEN_KEY = 'kpop.editToken';
+
+function editToken() {
+  try { return localStorage.getItem(EDIT_TOKEN_KEY) || ''; } catch (_) { return ''; }
+}
+
+function setEditToken(token) {
+  try {
+    if (token) localStorage.setItem(EDIT_TOKEN_KEY, token);
+    else localStorage.removeItem(EDIT_TOKEN_KEY);
+  } catch (_) {}
+}
+
+/** token が無い・違う */
+class AuthError extends Error {}
+
+/**
+ * 書き込み用の API。サーバーは JSON しか受け付けず、[web] edit_token を Bearer で要る。
+ * 401 なら覚えていた token を忘れる
+ */
+async function editApi(method, path, body) {
+  const token = editToken();
+  if (!token) throw new AuthError('no token');
+  const opts = { method, headers: { Authorization: `Bearer ${token}` } };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  if (res.status === 401) {
+    setEditToken('');
+    throw new AuthError('unauthorized');
+  }
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).error || detail; } catch (_) {}
+    throw new Error(`${res.status}: ${detail}`);
+  }
+  return res.json();
+}
+
+function editButton() {
+  return el('button', { type: 'button', class: 'edit-btn', text: '✎ 編集' });
+}
+
+function showEditError(msg, e) {
+  msg.textContent = e instanceof AuthError
+    ? 'token が違います。「やめる」から開き直して入れ直してください'
+    : String(e && e.message ? e.message : e);
+  msg.classList.add('error');
+}
+
+/** token を覚えていなければ入力欄を出し、サーバーで確かめてから open() */
+function withEditToken(slot, open, cancel) {
+  if (editToken()) { open(); return; }
+  const input = el('input', {
+    type: 'password', placeholder: 'edit token', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+  });
+  const msg = el('div', { class: 'edit-msg' });
+  const submit = async () => {
+    const token = input.value.trim();
+    if (!token) return;
+    setEditToken(token);
+    try {
+      await editApi('GET', '/api/edit/check');
+      open();
+    } catch (e) {
+      setEditToken('');
+      showEditError(msg, e instanceof AuthError ? new Error('token が違います') : e);
+    }
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  slot.replaceChildren(el('div', { class: 'panel-body editor' },
+    el('div', { class: 'edit-msg', text: '書き込むには token が要ります（このブラウザに覚えます）' }),
+    input,
+    el('div', { class: 'edit-actions' },
+      el('button', { type: 'button', class: 'btn primary', text: '覚える', onclick: submit }),
+      el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: cancel })
+    ),
+    msg
+  ));
+  input.focus();
+}
+
+function descriptionEditor(d, refresh, close) {
+  const area = el('textarea', { rows: '10', placeholder: '曲の説明を貼る（空にして保存すると消える）' });
+  area.value = (d.note && d.note.description) || '';
+  const msg = el('div', { class: 'edit-msg' });
+  const save = el('button', { type: 'button', class: 'btn primary', text: '保存' });
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    msg.classList.remove('error');
+    msg.textContent = '保存中…';
+    try {
+      await editApi('PUT', '/api/edit/note', { artist: d.artist, track: d.track, description: area.value });
+      await refresh();
+    } catch (e) {
+      showEditError(msg, e);
+      save.disabled = false;
+    }
+  });
+  requestAnimationFrame(() => area.focus());
+  return el('div', { class: 'panel-body editor' },
+    area,
+    el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close })),
+    msg
   );
-  return panel('Credits', d.credits.length, table);
+}
+
+/**
+ * クレジットの編集: 貼る → 読み取り（サーバーで。書き込まない）→ 名前の当て先を確かめる → 置き換える。
+ * 読み取りは貼ったり書き換えたりするたびに少し待ってからやり直す
+ */
+function creditsEditor(d, refresh, close) {
+  const area = el('textarea', {
+    rows: '8',
+    placeholder: 'Melon などのクレジットを貼る\n例: Korean Lyrics by 서지음\n    Composed by Ryan S. Jhun, …',
+  });
+  area.value = (d.note && d.note.credits_text) || '';
+  const previewSlot = el('div', { class: 'credit-preview' });
+  const removedBox = el('div', { class: 'removed' });
+  const msg = el('div', { class: 'edit-msg' });
+  const save = el('button', { type: 'button', class: 'btn primary', text: '置き換える', disabled: true });
+
+  let rows = [];     // [{ role, written, use: <input>, select: <select> }]
+  let current = [];  // 今 DB にあるクレジット
+
+  // 当て先を既定（いちばん上）から選び直したものだけ written を送り、サーバーに覚えさせる。
+  // 既定のまま通したものは次も同じ規則で見つかるので覚えない（間違った既定を固めないため）
+  const picks = () => rows
+    .filter((r) => r.use.checked)
+    .map((r) => ({
+      role: r.role,
+      name: r.select.value,
+      written: r.select.selectedIndex === 0 ? '' : r.written,
+    }));
+  const key = (c) => `${c.role}\u0000${c.name}`;
+
+  const update = () => {
+    const chosen = picks();
+    save.disabled = !chosen.length;
+    save.textContent = chosen.length ? `${chosen.length}件で置き換える` : '置き換える';
+    const next = new Set(chosen.map(key));
+    const removed = rows.length ? current.filter((c) => !next.has(key(c))) : [];
+    removedBox.replaceChildren(...(removed.length ? [
+      el('div', { class: 'edit-msg', text: `今のクレジットから外れるもの（${removed.length}）` }),
+      el('ul', null, removed.map((c) => el('li', null,
+        el('span', { class: roleClass(c.role), text: c.role }), ' ', c.name
+      ))),
+    ] : []));
+  };
+
+  const renderPreview = (p) => {
+    current = p.current;
+    rows = p.credits.map((c) => {
+      // 候補（前に当てた名前が先頭）→ 新しい作家 → この曲に今入っている名前（"라이언전" → "Ryan S. Jhun" のように
+      // 書き方からは当たらない名前を選べるように）
+      const listed = new Set(c.candidates.map((m) => m.name));
+      const options = c.candidates.map((m) => el('option', {
+        value: m.name,
+        text: `${m.name}（${m.songs}曲${m.learned ? '・前に選んだ' : ''}）`,
+      }));
+      if (!listed.has(c.written)) {
+        options.push(el('option', { value: c.written, text: `新しい作家: ${c.written}` }));
+        listed.add(c.written);
+      }
+      const others = [...new Set(p.current.map((x) => x.name))].filter((n) => !listed.has(n));
+      if (others.length) {
+        options.push(el('optgroup', { label: 'この曲に今入っている名前' },
+          others.map((n) => el('option', { value: n, text: n }))
+        ));
+      }
+      const select = el('select', { class: 'name-pick', 'aria-label': `${c.written} に当てる名前` }, options);
+      const use = el('input', { type: 'checkbox', checked: true, 'aria-label': `${c.written} を登録する` });
+      const item = el('li', null,
+        use,
+        el('span', { class: `role ${roleClass(c.role)}`, text: c.role }),
+        el('span', { class: 'written', text: c.written }),
+        select
+      );
+      select.addEventListener('change', update);
+      use.addEventListener('change', () => { item.classList.toggle('off', !use.checked); update(); });
+      return { role: c.role, written: c.written, select, use, item };
+    });
+    const unread = p.lines.filter((l) => !l.read);
+    // スマホでは「Role 貼った名前」の下に当てる名前を幅いっぱいに出す
+    previewSlot.replaceChildren(
+      rows.length
+        ? el('ul', { class: 'pick-list' }, rows.map((r) => r.item))
+        : el('div', { class: 'empty', text: 'クレジットを読み取れませんでした' }),
+      unread.length
+        ? el('details', { class: 'unread' },
+          el('summary', { text: `読み取らなかった行（${unread.length}）` }),
+          el('ul', null, unread.map((l) => el('li', { text: l.text })))
+        )
+        : null
+    );
+    update();
+  };
+
+  const runPreview = async () => {
+    const text = area.value;
+    msg.classList.remove('error');
+    if (!text.trim()) {
+      rows = [];
+      previewSlot.replaceChildren();
+      msg.textContent = '';
+      update();
+      return;
+    }
+    msg.textContent = '読み取り中…';
+    try {
+      const p = await editApi('POST', '/api/edit/credits/preview', { artist: d.artist, track: d.track, text });
+      if (area.value !== text) return; // 読み取っている間に書き換わった
+      renderPreview(p);
+      msg.textContent = '';
+    } catch (e) {
+      showEditError(msg, e);
+    }
+  };
+  area.addEventListener('input', debounce(runPreview, 500));
+
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    msg.classList.remove('error');
+    msg.textContent = '保存中…';
+    try {
+      await editApi('PUT', '/api/edit/credits', { artist: d.artist, track: d.track, text: area.value, credits: picks() });
+      await refresh();
+    } catch (e) {
+      showEditError(msg, e);
+      save.disabled = false;
+    }
+  });
+
+  if (area.value.trim()) runPreview();
+  requestAnimationFrame(() => area.focus());
+  return el('div', { class: 'panel-body editor' },
+    area,
+    msg,
+    previewSlot,
+    removedBox,
+    el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close }))
+  );
 }
 
 /* ========== Plays 枠（曲検索。TUIの SearchTrack の Plays と同じ） ========== */
@@ -481,12 +762,22 @@ function renderSongDetail(d, labelText) {
     return;
   }
   const withPlays = d.monthly_plays !== null && d.monthly_plays !== undefined;
+  // 書き込んだあとに同じ曲を取り直して描き直す（Home でも今日の曲を選び直さない）
+  const refresh = async () => {
+    const fresh = await api('/api/search/track', { artist: d.artist, track: d.track });
+    if (!withPlays) fresh.monthly_plays = null;
+    fresh.is_random_fallback = d.is_random_fallback;
+    const y = window.scrollY;
+    renderSongDetail(fresh, labelText);
+    window.scrollTo(0, y);
+  };
   setContent(
     songHead(d, labelText),
     el('div', { class: `grid ${withPlays ? 'grid-4' : 'grid-3'}` },
       artPanel(d), trackDataPanel(d), dropsPanel(d), withPlays ? playsPanel(d.monthly_plays) : null
     ),
-    creditsPanel(d)
+    descriptionPanel(d, refresh),
+    creditsPanel(d, refresh)
   );
 }
 

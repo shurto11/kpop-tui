@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::models::{ArtistData, TrackData, CreditData, WriterData, parse_genres, genres_to_string};
+use crate::models::{ArtistData, TrackData, TrackNote, CreditData, WriterData, parse_genres, genres_to_string};
 use crate::ranking::WriterCredit;
 
 pub struct Database {
@@ -11,7 +11,7 @@ pub struct Database {
 }
 
 /// 変えると sync_rev が進むテーブル（TUI に写すデータ全部）
-const SYNCED_TABLES: [&str; 7] = [
+const SYNCED_TABLES: [&str; 9] = [
     "credit_data",
     "track_data",
     "artist_data",
@@ -19,6 +19,8 @@ const SYNCED_TABLES: [&str; 7] = [
     "writer_aka",
     "aka_dismissed",
     "writer_genius",
+    "track_note",
+    "credit_name_map",
 ];
 
 impl Database {
@@ -123,6 +125,22 @@ impl Database {
                 genius_id INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_writer_genius_id ON writer_genius(genius_id);
+
+            -- 曲の説明とクレジットの原文（ブラウザ版で貼る）。曲を開いたときだけ読む
+            CREATE TABLE IF NOT EXISTS track_note (
+                artist TEXT NOT NULL,
+                track TEXT NOT NULL,
+                description TEXT,
+                credits_text TEXT,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (artist, track)
+            );
+
+            -- 貼ったクレジットの名前（credit_text::key の形）→ ブラウザ版で当てた DB の名前。次から最初の候補にする
+            CREATE TABLE IF NOT EXISTS credit_name_map (
+                written_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
 
             -- インデックス
             CREATE INDEX IF NOT EXISTS idx_song_artist ON credit_data(artist);
@@ -913,6 +931,193 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    // ========== TrackNote（ブラウザ版で貼る曲の説明・クレジットの原文） ==========
+
+    /// 曲の説明とクレジットの原文。
+    /// track_note の無い古い DB を読み取り専用で開いたとき（手元で kpop-web を動かすとき）も None を返す
+    pub fn get_track_note(&self, artist: &str, track: &str) -> Result<Option<TrackNote>> {
+        if !self.has_table("track_note")? {
+            return Ok(None);
+        }
+        let result = self.conn.query_row(
+            "SELECT artist, track, description, credits_text, updated_at FROM track_note
+             WHERE artist = ?1 AND track = ?2",
+            params![artist, track],
+            |row| {
+                Ok(TrackNote {
+                    artist: row.get(0)?,
+                    track: row.get(1)?,
+                    description: row.get(2)?,
+                    credits_text: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
+        );
+        match result {
+            Ok(note) => Ok(Some(note)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn has_table(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// その曲が DB にあるか（クレジットか TrackData のどちらかがあれば）
+    pub fn song_exists(&self, artist: &str, track: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM credit_data WHERE artist = ?1 AND track = ?2)
+                 OR EXISTS(SELECT 1 FROM track_data WHERE artist = ?1 AND track = ?2)",
+            params![artist, track],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// 曲の説明を書き換える。None なら消す
+    pub fn set_track_description(&self, artist: &str, track: &str, description: Option<&str>) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.set_note_column(artist, track, "description", description)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// track_note の1列を書き換える。説明もクレジットの原文も無くなったら行ごと消す
+    fn set_note_column(&self, artist: &str, track: &str, column: &str, value: Option<&str>) -> Result<()> {
+        debug_assert!(matches!(column, "description" | "credits_text"));
+        match value {
+            Some(value) => {
+                self.conn.execute(
+                    &format!(
+                        "INSERT INTO track_note (artist, track, {column}, updated_at)
+                         VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)
+                         ON CONFLICT(artist, track) DO UPDATE SET
+                           {column} = excluded.{column},
+                           updated_at = excluded.updated_at"
+                    ),
+                    params![artist, track, value],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    &format!(
+                        "UPDATE track_note SET {column} = NULL, updated_at = CURRENT_TIMESTAMP
+                         WHERE artist = ?1 AND track = ?2 AND {column} IS NOT NULL"
+                    ),
+                    params![artist, track],
+                )?;
+                self.conn.execute(
+                    "DELETE FROM track_note WHERE artist = ?1 AND track = ?2
+                       AND description IS NULL AND credits_text IS NULL",
+                    params![artist, track],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 曲のクレジットを credits（(Role, 名前)）に置き換え、貼った原文を track_note に残す。
+    ///
+    /// - 並びは Lyricist → Composer → Arranger → Writer（同じ Role の中は渡した順。Genius から入れたときと同じ）
+    /// - Log（入力順）は曲の最初の行の id で並ぶので、曲が Log の先頭に動かないよう、
+    ///   今ある行を前から順に書き換え、足りない分を足し、余った分を消す
+    /// - 増えた・減った作家の count も数え直す
+    pub fn replace_track_credits(
+        &self,
+        artist: &str,
+        track: &str,
+        credits: &[(String, String)],
+        credits_text: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let current = self.search_song(artist, track)?;
+        let (date, album) = current
+            .first()
+            .map(|c| (c.date.clone(), c.album.clone()))
+            .unwrap_or_default();
+
+        let mut wanted: Vec<&(String, String)> = Vec::new();
+        for c in credits {
+            if !wanted.contains(&c) {
+                wanted.push(c);
+            }
+        }
+        let rank = |role: &str| crate::ranking::ROLES.iter().position(|r| *r == role).unwrap_or(usize::MAX);
+        wanted.sort_by_key(|(role, _)| rank(role));
+
+        for (i, (role, name)) in wanted.iter().enumerate() {
+            match current.get(i) {
+                Some(old) if old.role.as_deref() == Some(role) && old.name.as_deref() == Some(name) => {}
+                Some(old) => {
+                    self.conn.execute(
+                        "UPDATE credit_data SET role = ?1, name = ?2 WHERE id = ?3",
+                        params![role, name, old.id],
+                    )?;
+                }
+                None => {
+                    self.conn.execute(
+                        "INSERT INTO credit_data (artist, date, album, track, role, name)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![artist, date, album, track, role, name],
+                    )?;
+                }
+            }
+        }
+        for old in current.iter().skip(wanted.len()) {
+            self.conn.execute("DELETE FROM credit_data WHERE id = ?1", [old.id])?;
+        }
+
+        let mut names: Vec<&str> = current.iter().filter_map(|c| c.name.as_deref()).collect();
+        names.extend(wanted.iter().map(|(_, name)| name.as_str()));
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            self.update_writer_count(name)?;
+        }
+
+        self.set_note_column(artist, track, "credits_text", credits_text)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 貼った名前に当てた DB の名前を覚える（written_key は credit_text::key の形）
+    pub fn remember_credit_names(&self, pairs: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (written_key, name) in pairs {
+            self.conn.execute(
+                "INSERT INTO credit_name_map (written_key, name) VALUES (?1, ?2)
+                 ON CONFLICT(written_key) DO UPDATE SET name = excluded.name
+                 WHERE name <> excluded.name",
+                params![written_key, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 覚えた当て先（written_key → DB の名前）
+    pub fn credit_name_map(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT written_key, name FROM credit_name_map")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<HashMap<_, _>, _>>().map_err(Into::into)
+    }
+
+    /// クレジットにある名前と、その名前で関わった曲の数（多い順）。
+    /// 貼ったクレジットの名前を DB の名前に当てるのに使う
+    pub fn credit_name_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, COUNT(DISTINCT artist || char(31) || track) AS n FROM credit_data
+             WHERE name IS NOT NULL AND name <> ''
+             GROUP BY name ORDER BY n DESC, name",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     // ========== TrackData ==========
@@ -2233,6 +2438,154 @@ mod sync_rev_tests {
         assert_eq!(copy.rev().unwrap(), db.rev().unwrap());
         assert_eq!(copy.get_primary_name("B").unwrap(), "A");
         drop(copy);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod track_note_tests {
+    use super::*;
+
+    fn credit_rows(db: &Database, artist: &str, track: &str) -> Vec<(i64, String, String)> {
+        db.search_song(artist, track)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.id.unwrap(), c.role.unwrap(), c.name.unwrap()))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(r, n)| (r.to_string(), n.to_string())).collect()
+    }
+
+    fn db_with_song() -> Database {
+        let db = Database::open(":memory:").unwrap();
+        let mut song = CreditData::new("IVE".into(), "I AM".into());
+        song.date = Some("2023-04-10".into());
+        song.album = Some("I've IVE".into());
+        for (role, name) in [("composer", "Ryan S. Jhun"), ("arranger", "Ryan S. Jhun"), ("writer", "Old Name")] {
+            song.role = Some(role.into());
+            song.name = Some(name.into());
+            db.insert_song(&song).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn description_is_saved_and_cleared() {
+        let db = db_with_song();
+        assert!(db.get_track_note("IVE", "I AM").unwrap().is_none());
+
+        let rev = db.rev().unwrap();
+        db.set_track_description("IVE", "I AM", Some("내가 가는 길에\n확신을")).unwrap();
+        assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
+        let note = db.get_track_note("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(note.description.as_deref(), Some("내가 가는 길에\n확신을"));
+        assert_eq!(note.credits_text, None);
+
+        db.set_track_description("IVE", "I AM", None).unwrap();
+        assert!(db.get_track_note("IVE", "I AM").unwrap().is_none(), "空になったら行ごと消す");
+    }
+
+    #[test]
+    fn replacing_credits_keeps_log_position_and_sorts_roles() {
+        let db = db_with_song();
+        let first_id = credit_rows(&db, "IVE", "I AM")[0].0;
+
+        let wanted = pairs(&[
+            ("composer", "Ryan S. Jhun"),
+            ("composer", "Kristin Marie Skolem"),
+            ("lyricist", "Kim Eana (김이나)"),
+            ("arranger", "Ryan S. Jhun"),
+            ("composer", "Ryan S. Jhun"),
+        ]);
+        db.replace_track_credits("IVE", "I AM", &wanted, Some("Korean Lyrics by 김이나")).unwrap();
+
+        let rows = credit_rows(&db, "IVE", "I AM");
+        assert_eq!(rows[0].0, first_id, "曲の最初の行の id は変わらない（Log で動かない）");
+        let got: Vec<(&str, &str)> = rows.iter().map(|(_, r, n)| (r.as_str(), n.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("lyricist", "Kim Eana (김이나)"),
+                ("composer", "Ryan S. Jhun"),
+                ("composer", "Kristin Marie Skolem"),
+                ("arranger", "Ryan S. Jhun"),
+            ]
+        );
+        // 日付・アルバムは今の行から引き継ぐ
+        let all = db.search_song("IVE", "I AM").unwrap();
+        assert!(all.iter().all(|c| c.date.as_deref() == Some("2023-04-10") && c.album.as_deref() == Some("I've IVE")));
+        // 消えた作家の行は残らない
+        assert!(all.iter().all(|c| c.name.as_deref() != Some("Old Name")));
+
+        let note = db.get_track_note("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(note.credits_text.as_deref(), Some("Korean Lyrics by 김이나"));
+    }
+
+    #[test]
+    fn replacing_with_fewer_credits_deletes_the_rest_and_recounts() {
+        let db = db_with_song();
+        let mut other = CreditData::new("IVE".into(), "Kitsch".into());
+        other.role = Some("composer".into());
+        other.name = Some("Ryan S. Jhun".into());
+        db.insert_song(&other).unwrap();
+        db.update_writer_count("Ryan S. Jhun").unwrap();
+
+        db.replace_track_credits("IVE", "I AM", &pairs(&[("lyricist", "New Writer")]), None).unwrap();
+
+        let rows = credit_rows(&db, "IVE", "I AM");
+        assert_eq!(rows.len(), 1);
+        let count = |name: &str| -> Option<i64> {
+            db.conn
+                .query_row("SELECT count FROM credit_data WHERE name = ?1 LIMIT 1", [name], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("Ryan S. Jhun"), Some(1), "I AM から外れた分が減る");
+        assert_eq!(count("New Writer"), Some(1));
+    }
+
+    #[test]
+    fn name_counts_are_by_song() {
+        let db = db_with_song();
+        let mut other = CreditData::new("IVE".into(), "Kitsch".into());
+        other.role = Some("composer".into());
+        other.name = Some("Ryan S. Jhun".into());
+        db.insert_song(&other).unwrap();
+
+        // Role が2つでも曲は1つ。曲の多い順
+        assert_eq!(
+            db.credit_name_counts().unwrap(),
+            vec![("Ryan S. Jhun".to_string(), 2), ("Old Name".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn remembered_names_are_overwritten_by_the_latest_choice() {
+        let db = Database::open(":memory:").unwrap();
+        db.remember_credit_names(&[("라이언전".into(), "Ryan S. Jhun".into())]).unwrap();
+        let rev = db.rev().unwrap();
+        db.remember_credit_names(&[("라이언전".into(), "Ryan S. Jhun".into())]).unwrap();
+        assert_eq!(db.rev().unwrap(), rev, "同じ当て先なら書き込まない");
+
+        db.remember_credit_names(&[("라이언전".into(), "라이언 전 (Ryan S. Jhun)".into())]).unwrap();
+        assert_eq!(db.credit_name_map().unwrap().get("라이언전").map(String::as_str), Some("라이언 전 (Ryan S. Jhun)"));
+    }
+
+    #[test]
+    fn old_database_without_track_note_reads_as_none() {
+        let dir = std::env::temp_dir().join(format!("kpop-note-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE credit_data (id INTEGER PRIMARY KEY, artist TEXT, track TEXT);")
+            .unwrap();
+
+        let db = Database::open_readonly(&path).unwrap();
+        assert!(db.get_track_note("IVE", "I AM").unwrap().is_none());
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

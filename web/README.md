@@ -1,7 +1,7 @@
 # kpop-web — ブラウザ版
 
 `kpop.db` をスマホのブラウザから閲覧・検索できるようにしたもの。Tailscale 経由で tailnet 内にだけ公開する。
-ブラウザからは閲覧だけ。
+ブラウザから書き込めるのは曲の説明とクレジットだけ（サーバーに `[web] edit_token` があるとき。[曲の説明・クレジットの編集](#曲の説明クレジットの編集)）。
 
 ふだんは dynabook で DB の正を持つサーバーとして動いている（`config.toml` に `[web] token` があるとき）。
 そのときは kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（`/api/sync/*`）も受け付ける。
@@ -86,6 +86,30 @@ TUI に合わせているところ:
   ユーザー名は本名義、無ければ Aka の名前の Genius artist ID から引く（`writer_genius` に ID がある作家だけ）。
   サーバーの config.toml に `[genius] access_token` が無いと出ない。
 
+## 曲の説明・クレジットの編集
+
+サーバーの config.toml に `[web] edit_token` があると、曲の画面（Home・曲検索）の Description と Credits に「✎ 編集」が出る。
+初めて押したときに edit_token を聞かれ、そのブラウザの localStorage に覚える（違えば忘れて聞き直す）。
+
+- **Description:** 貼った文章をそのまま保存し、改行もそのまま出す。空にして保存すると消える。
+- **Credits:** Melon のアルバム紹介などからその曲のクレジットを貼ると、サーバーが読み取って（`src/credit_text.rs`）
+  1件ずつ「Role・貼った名前・登録する名前」を出す。確かめて「N件で置き換える」を押すと、その曲の credit_data を置き換える。
+  - 読み取る見出し: `Lyrics` / `Korean Lyrics by` / `Rap Making` / `작사` → lyricist、`Composed by` / `Composition` / `Music by` / `작곡` → composer、
+    `Arranged by` / `Arrangement` / `Instrumental and Programming` / `편곡` → arranger、`Written by` / `Words & Music by` → writer。
+    `작사/작곡: A` のように並べた見出しは両方の Role、`작사 : A / 작곡 : B` のように1行に2つあればそれぞれ読む。
+    `Producer` や `Mixed by`、曲紹介の文は読まない（「読み取らなかった行」に出る）。
+  - 登録する名前は DB にある名前の候補から選ぶ（Genius 式の `Seo Ji Eum (서지음)` に `서지음` を当てるなど）。
+    候補は、前に当て直した名前 → 同じ名前 → 括弧の外か中が同じ → 単語2つ以上が頭から同じ（`Audun Agnar` と `Audun Agnar Guldbrandsen`）の順。
+    当たらなければ「新しい作家」になり、その曲に今入っている名前からも選べる（`라이언전` → `Ryan S. Jhun`）。
+    いちばん上から選び直した当て先は覚えて、次から最初の候補にする（`credit_name_map`）。
+  - 置き換えで外れるクレジットは「今のクレジットから外れるもの」に出る。チェックを外した行は登録しない。
+  - 曲が Log で動かないよう、今ある行を前から書き換える（日付・アルバムも引き継ぐ）。並びは Lyricist → Composer → Arranger → Writer。
+    増減した作家の Count も数え直す。貼った原文は track_note に残り、次に開いたときの入力欄に入る。
+
+書き込みは JSON だけを受け付け、edit_token を `Authorization: Bearer` で要る。
+別のサイトのページからは、ブラウザが送る前の確認（CORS の preflight）で止まるので、tailnet 内のブラウザを踏み台にされても書き込めない。
+edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・クレジットに限っている。
+
 ## API
 
 | エンドポイント | 返すもの |
@@ -99,6 +123,17 @@ TUI に合わせているところ:
 | `GET /api/writer/instagram?name=` | 作家の Instagram のユーザー名 `handle`（Genius の `instagram_name`。無ければ null。結果をキャッシュ） |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
 
+ブラウザからの書き込み用（`[web] edit_token` があるときだけ。無ければ 404。`Authorization: Bearer <edit_token>` と JSON の body が要る）:
+
+| エンドポイント | 用途 |
+| --- | --- |
+| `GET /api/edit/check` | edit_token が合っているか（ブラウザで覚える前に確かめる） |
+| `PUT /api/edit/note` | 曲の説明を書き換える（`{artist, track, description}`。空なら消す）。返すのは書き換えたあとの `note` |
+| `POST /api/edit/credits/preview` | 貼ったクレジットを読み取り、名前の候補と今のクレジットを返す（`{artist, track, text}`。書き込まない） |
+| `PUT /api/edit/credits` | 曲のクレジットを置き換える（`{artist, track, text, credits: [{role, name, written}]}`。`written` は当て直したときだけ） |
+
+曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`credits_text`）と `editable`（edit_token があるか）も入る。
+
 TUI との同期用（`[web] token` があるときだけ。`Authorization: Bearer <token>` が要る）:
 
 | エンドポイント | 用途 |
@@ -111,5 +146,5 @@ TUI との同期用（`[web] token` があるときだけ。`Authorization: Bear
 ## 未実装
 
 書き込み系（Input / AutoAdd / Genius スクレイピング / Quiz）はTUI版のみ。
-ブラウザ版は読み取り専用（TrackData の SOTY / AOTY の切り替えなども TUI のみ）。
+ブラウザ版で書き込めるのは曲の説明とクレジットだけ（TrackData の SOTY / AOTY の切り替えなども TUI のみ）。
 曲の再生（`c` / `x`）もできないので、Spotify で開くリンクを使う。

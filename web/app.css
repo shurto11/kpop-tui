@@ -247,7 +247,7 @@ main {
   margin-bottom: 5px;
 }
 
-input[type="text"], input[type="search"] {
+input[type="text"], input[type="search"], input[type="password"] {
   width: 100%;
   padding: 10px 12px;
   font: inherit;
@@ -410,6 +410,100 @@ td.known, td.known .link-row { font-weight: 700; }
 .ig-panel { max-width: 540px; }
 .ig-panel > .panel-body { padding: 0; }
 .ig-embed { display: block; width: 100%; border: 0; }
+
+/* ========== 編集（曲の説明・クレジット） ========== */
+
+.panel > h2.with-action { display: flex; align-items: center; gap: 6px; }
+.edit-btn {
+  margin-left: auto;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--accent);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.edit-btn:hover { border-color: var(--accent); }
+
+.note-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+
+.editor { display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid var(--border-soft); }
+.editor textarea {
+  width: 100%;
+  min-height: 9em;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 16px; /* iOSの自動ズーム防止 */
+  line-height: 1.6;
+  color: var(--fg);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  outline: none;
+  resize: vertical;
+}
+.editor textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(14, 116, 144, 0.12); }
+
+.edit-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn {
+  padding: 7px 14px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--fg-dim);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.btn.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+.btn:disabled { opacity: 0.45; cursor: default; }
+
+.edit-msg { font-size: 12px; color: var(--fg-faint); }
+.edit-msg:empty { display: none; }
+.edit-msg.error { color: var(--red); }
+
+.pick-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.pick-list li {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 6px 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 13px;
+}
+.pick-list li:first-child { border-top: none; }
+.pick-list li.off { opacity: 0.45; }
+.pick-list .written { overflow-wrap: anywhere; }
+.pick-list .name-pick { grid-column: 1 / -1; width: 100%; }
+@media (min-width: 760px) {
+  .pick-list li { grid-template-columns: auto 6.5em minmax(10em, 1fr) minmax(14em, 1.3fr); }
+  .pick-list .name-pick { grid-column: auto; }
+}
+.name-pick {
+  max-width: 100%;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 16px; /* iOSの自動ズーム防止 */
+  color: var(--fg);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.removed ul, .unread ul { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
+.removed li { color: var(--fg-dim); text-decoration: line-through; }
+.unread summary { cursor: pointer; font-size: 12px; color: var(--fg-faint); }
+.unread li { color: var(--fg-faint); overflow-wrap: anywhere; }
 
 /* ========== ツールバー ========== */
 
