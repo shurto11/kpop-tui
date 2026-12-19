@@ -67,6 +67,10 @@ token = "..."        # サーバーの [web] token と同じもの
 [web]                # サーバー側（kpop-web）: あれば DB の正として TUI からの書き込みを受け付ける
 token = "..."        # `openssl rand -hex 32` などで作る
 edit_token = "..."   # あればブラウザ版から曲の説明・クレジットを書き込める（token とは別のもの）
+
+[translate]          # サーバー側（kpop-web）: あればブラウザ版で貼った曲の説明を日本語に訳す
+claude = "/home/<user>/.local/bin/claude"  # Claude Code（ログイン済みのもの）。systemd から動かすので絶対パスで
+# model = "sonnet"   # claude --model に渡す。無ければ Claude Code の既定
 ```
 
 `access_token` は [Genius の API Clients](https://genius.com/api-clients) でクライアントを作り、
@@ -257,7 +261,7 @@ Spotify は 2026年7月から連携の有効期限を6か月にしたので、Li
 | `writer_aka` | 同一人物の別名（primary_name ↔ alias_name） |
 | `aka_dismissed` | WriterAka で一覧から外したペア |
 | `writer_genius` | クレジット名 → Genius artist ID |
-| `track_note` | 曲の説明と、ブラウザ版でクレジット欄に貼った原文（artist, track, description, credits_text） |
+| `track_note` | 曲の説明とその日本語訳、ブラウザ版でクレジット欄に貼った原文（artist, track, description, description_ja, credits_text） |
 | `credit_name_map` | ブラウザ版で、貼ったクレジットの名前を当て直した先（次から最初の候補にする） |
 
 スキーマは起動時に自動で作成・マイグレーションされる。
@@ -381,6 +385,7 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 `https://kpop.yoshu.닷넷/` を開くと、閲覧・検索できる。
 サーバーの config.toml に `[web] edit_token` があれば、曲の画面で説明とクレジットも書き込める
 （Melon などから貼ったクレジットを読み取って credit_data を置き換える。ほかの書き込みは TUI だけ）。
+`[translate] claude` もあれば、貼った説明をサーバーの Claude Code が日本語に訳し、原文と切り替えて読める。
 `https://dynabook.tail03bd8e.ts.net:8788/` でも同じものが開ける。
 再生回数（TrackData の Plays 列・曲検索の Plays 枠・WriterSearch の `plays` 行）と Ranking > Writer も TUI と同じように見られる。
 Writer の画面では、作家の Instagram（Genius に登録があるもの）へのリンクと最近の投稿の埋め込みも見られる（ブラウザ版だけ）。
@@ -412,6 +417,7 @@ src/
 ├── bin/web.rs     bin: kpop-web（axum サーバー + JSON API + TUI との同期）
 ├── lib.rs         TUI 版とブラウザ版で共有するライブラリ
 ├── credit_text.rs ブラウザ版で貼ったクレジットの読み取りと、DB の名前の候補
+├── translate.rs   曲の説明の日本語訳（Claude Code の claude -p を動かす）
 ├── db/            SQLite の操作・マイグレーション・CSV 入出力
 ├── models/        データ構造と config
 ├── scraper/       Genius / songbpm / ジャケットの取得

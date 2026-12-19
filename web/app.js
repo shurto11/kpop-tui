@@ -368,10 +368,10 @@ function creditsPanel(d, refresh) {
 function descriptionPanel(d, refresh) {
   const text = d.note && d.note.description;
   if (!text && !d.editable) return null;
-  const view = text
-    ? el('div', { class: 'panel-body note-text', text })
-    : el('div', { class: 'empty', text: '説明はまだありません' });
+  const view = el('div');
   const slot = el('div', null, view);
+  // 曲を描き直したり別の画面に移ったりしたら slot は外れる（訳を待つのもやめる）
+  showDescription(view, d, () => slot.isConnected);
   const editBtn = d.editable ? editButton() : null;
   if (editBtn) {
     const close = () => { editBtn.hidden = false; slot.replaceChildren(view); };
@@ -381,6 +381,81 @@ function descriptionPanel(d, refresh) {
     });
   }
   return panel('Description', null, slot, 'note-panel', editBtn);
+}
+
+/* 説明の表示言語（'orig' 原文 / 'ja' 日本語訳）。端末ごとに覚える。既定は日本語 */
+const DESC_LANG_KEY = 'kpop.descLang';
+
+function descLang() {
+  try { return localStorage.getItem(DESC_LANG_KEY) === 'orig' ? 'orig' : 'ja'; } catch (_) { return 'ja'; }
+}
+
+function setDescLang(lang) {
+  try { localStorage.setItem(DESC_LANG_KEY, lang); } catch (_) {}
+}
+
+/** 日本語訳を待つとき、見に行く間隔と、あきらめるまでの長さ */
+const TRANSLATION_POLL_MS = 3000;
+const TRANSLATION_WAIT_MS = 5 * 60 * 1000;
+
+/**
+ * 説明を view に描く。日本語訳があれば 原文 / 日本語 を切り替えられる。
+ * 訳を待っている間（サーバーが Claude Code で訳している）は見に行き、入ったら描き直す
+ */
+function showDescription(view, d, alive) {
+  const note = d.note || {};
+  if (!note.description) {
+    view.replaceChildren(el('div', { class: 'empty', text: '説明はまだありません' }));
+    return;
+  }
+  const body = el('div', { class: 'note-text' });
+  if (note.description_ja) {
+    const buttons = {
+      orig: el('button', { type: 'button', text: '原文' }),
+      ja: el('button', { type: 'button', text: '日本語' }),
+    };
+    const show = (lang) => {
+      body.textContent = lang === 'orig' ? note.description : note.description_ja;
+      for (const [k, b] of Object.entries(buttons)) b.setAttribute('aria-pressed', String(k === lang));
+    };
+    for (const [lang, b] of Object.entries(buttons)) {
+      b.addEventListener('click', () => { setDescLang(lang); show(lang); });
+    }
+    show(descLang());
+    view.replaceChildren(el('div', { class: 'panel-body' },
+      el('div', { class: 'lang-toggle', role: 'group', 'aria-label': '説明の言語' }, buttons.orig, buttons.ja),
+      body
+    ));
+    return;
+  }
+  body.textContent = note.description;
+  const statusText = {
+    pending: '日本語訳を作っています…',
+    failed: '日本語訳に失敗しました。しばらくしてから自動でやり直します',
+  }[d.translation];
+  const status = statusText ? el('div', { class: `translate-status ${d.translation}`, text: statusText }) : null;
+  view.replaceChildren(el('div', { class: 'panel-body' }, status, body));
+  if (d.translation === 'pending') waitForTranslation(view, d, alive, status, Date.now());
+}
+
+function waitForTranslation(view, d, alive, status, started) {
+  setTimeout(async () => {
+    if (!alive()) return;
+    let fresh = null;
+    try { fresh = await api('/api/note', { artist: d.artist, track: d.track }); } catch (_) {}
+    if (!alive()) return;
+    if (fresh && fresh.translation !== 'pending') {
+      d.note = fresh.note;
+      d.translation = fresh.translation;
+      showDescription(view, d, alive);
+      return;
+    }
+    if (Date.now() - started > TRANSLATION_WAIT_MS) {
+      status.textContent = '日本語訳に時間がかかっています。あとで開き直してください';
+      return;
+    }
+    waitForTranslation(view, d, alive, status, started);
+  }, TRANSLATION_POLL_MS);
 }
 
 /* ========== ブラウザからの書き込み（曲の説明・クレジット） ========== */

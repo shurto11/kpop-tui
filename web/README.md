@@ -92,6 +92,7 @@ TUI に合わせているところ:
 初めて押したときに edit_token を聞かれ、そのブラウザの localStorage に覚える（違えば忘れて聞き直す）。
 
 - **Description:** 貼った文章をそのまま保存し、改行もそのまま出す。空にして保存すると消える。
+  サーバーの config.toml に `[translate] claude` があれば、保存したあとサーバーが日本語に訳す（下の「説明の日本語訳」）。
 - **Credits:** Melon のアルバム紹介などからその曲のクレジットを貼ると、サーバーが読み取って（`src/credit_text.rs`）
   1件ずつ「Role・貼った名前・登録する名前」を出す。確かめて「N件で置き換える」を押すと、その曲の credit_data を置き換える。
   - 読み取る見出し: `Lyrics` / `Korean Lyrics by` / `Rap Making` / `작사` → lyricist、`Composed by` / `Composition` / `Music by` / `작곡` → composer、
@@ -110,6 +111,30 @@ TUI に合わせているところ:
 別のサイトのページからは、ブラウザが送る前の確認（CORS の preflight）で止まるので、tailnet 内のブラウザを踏み台にされても書き込めない。
 edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・クレジットに限っている。
 
+## 説明の日本語訳
+
+サーバー（dynabook）の Claude Code を `claude -p` で動かして訳す（Claude API は使わない。Claude Code にログインした契約で動く）。
+
+- 説明を保存すると訳すスレッドが起き、1件ずつ訳して `track_note.description_ja` に入れる。
+  起動したときにも、訳の無い説明を拾って訳す。
+- 訳している間、画面には「日本語訳を作っています…」と出て、3秒ごとに `/api/note` を見に行く。
+  訳が入ると「原文 / 日本語」の切り替えが出る（選んだほうはそのブラウザに覚える。既定は日本語）。
+- 説明を書き換えると訳は消えて訳し直す。同じ文章で保存し直しただけなら訳は残す。
+  訳している間に書き換わったら、前の文章の訳は入れない。
+- 訳せなかったとき（ログインが切れた・claude が無いなど）は「日本語訳に失敗しました」と出て、
+  1分 → 10分 → 1時間 → 以後6時間ごとにやり直す。理由は `journalctl --user -u kpop-web` に出る。
+- claude には道具（ファイル・コマンド・Web）を渡さず、MCP・設定ファイル・スラッシュコマンドも読ませず、空のディレクトリで動かす。
+  貼った文章に何が書いてあっても、訳文が返るだけ（指示は `src/translate.rs` の `SYSTEM_PROMPT`）。
+
+準備（dynabook で一度だけ）: `~/.local/bin/claude` を起動して `/login` でログインし、config.toml に次を書いて kpop-web を再起動する。
+SSH 越しだと `claude auth login` にはコードを貼る欄が無い。`/login` でもコードを貼れないときは、dynabook の tmux の中で
+`claude` を起動し、別の端末から `tmux send-keys -t <session> -l "$(cat コードを保存したファイル)"` で打ち込む（貼り付けでなく入力として届く）。
+
+```toml
+[translate]
+claude = "/home/<user>/.local/bin/claude"
+```
+
 ## API
 
 | エンドポイント | 返すもの |
@@ -122,6 +147,7 @@ edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く�
 | `GET /api/suggest/{writers,artists,tracks}?q=&artist=` | 入力補完 |
 | `GET /api/writer/instagram?name=` | 作家の Instagram のユーザー名 `handle`（Genius の `instagram_name`。無ければ null。結果をキャッシュ） |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
+| `GET /api/note?artist=&track=` | 曲の説明 `note` と日本語訳の様子 `translation`（訳が入るまで画面が見に来る） |
 
 ブラウザからの書き込み用（`[web] edit_token` があるときだけ。無ければ 404。`Authorization: Bearer <edit_token>` と JSON の body が要る）:
 
@@ -132,7 +158,8 @@ edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く�
 | `POST /api/edit/credits/preview` | 貼ったクレジットを読み取り、名前の候補と今のクレジットを返す（`{artist, track, text}`。書き込まない） |
 | `PUT /api/edit/credits` | 曲のクレジットを置き換える（`{artist, track, text, credits: [{role, name, written}]}`。`written` は当て直したときだけ） |
 
-曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`credits_text`）と `editable`（edit_token があるか）も入る。
+曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`description_ja`・`credits_text`）、
+`editable`（edit_token があるか）、`translation`（`"pending"` 訳している / `"failed"` 訳せなかった / 訳がある・訳さないときは null）も入る。
 
 TUI との同期用（`[web] token` があるときだけ。`Authorization: Bearer <token>` が要る）:
 

@@ -11,11 +11,14 @@
 //!
 //! DB の正を持ち、`[web] edit_token` もあれば、ブラウザから曲の説明とクレジットを書き込める（/api/edit/*）。
 //! 書き込みは JSON だけを受け付け、edit_token を Bearer で要る（別サイトからの書き込みを二重に防ぐ）。
+//!
+//! `[translate] claude` もあれば、書き込まれた曲の説明を Claude Code（claude -p）で日本語に訳して入れる。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -37,6 +40,7 @@ use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::scraper::GeniusApi;
 use kpop_tui::sync::{self, Op, OpResponse, PlaysPage};
+use kpop_tui::translate::ClaudeTranslator;
 
 /// ListenBrainz を見に行く間隔（TUI がやっていたのと同じ）
 const LISTENBRAINZ_SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -70,6 +74,23 @@ struct AppState {
     sync: Option<SyncState>,
     /// ブラウザから書き込むときの token（DB の正を持ち、[web] edit_token があるときだけ）
     edit_token: Option<String>,
+    /// 曲の説明の日本語訳（DB の正を持ち、[translate] claude があるときだけ）
+    translate: Option<TranslateState>,
+}
+
+/// 曲の説明を訳すスレッドとのやりとり
+struct TranslateState {
+    /// 説明が書き換わったら送って、訳すスレッドを起こす
+    wake: mpsc::Sender<()>,
+    /// 訳せなかった説明（(artist, track) → いつやり直すか）
+    failures: Mutex<HashMap<(String, String), TranslateFailure>>,
+}
+
+struct TranslateFailure {
+    /// 訳そうとした説明。書き換わったら、この失敗は忘れてすぐ訳し直す
+    source: String,
+    attempts: u32,
+    retry_at: Instant,
 }
 
 /// TUI との同期に使うもの
@@ -144,6 +165,9 @@ struct SongDetail {
     note: Option<TrackNote>,
     /// ブラウザから書き込めるか（[web] edit_token があるか）
     editable: bool,
+    /// 説明の日本語訳の様子。"pending"（訳している・順番待ち）/ "failed"（訳せなかった。あとでやり直す）/
+    /// null（訳がある・説明が無い・訳さない設定）
+    translation: Option<&'static str>,
 }
 
 /// TrackData に再生回数を足したもの（View > TrackData の Plays 列）
@@ -301,6 +325,16 @@ async fn main() -> Result<()> {
     let serves_sync = sync.is_some();
     let edit_token = config.web_edit_token().map(str::to_string);
     let serves_edit = edit_token.is_some();
+    let translator = config
+        .translate_claude()
+        .map(|claude| ClaudeTranslator::new(claude, config.translate_model().map(str::to_string)));
+    let (translate, translate_wake) = match translator {
+        Some(_) => {
+            let (wake, woken) = mpsc::channel();
+            (Some(TranslateState { wake, failures: Mutex::new(HashMap::new()) }), Some(woken))
+        }
+        None => (None, None),
+    };
 
     // reqwest::blocking のクライアントは tokio のワーカー上で作れないので専用スレッドで作る
     let genius_config = config.clone();
@@ -321,7 +355,15 @@ async fn main() -> Result<()> {
         play_counts: Mutex::new(None),
         sync,
         edit_token,
+        translate,
     });
+    if let (Some(translator), Some(woken)) = (translator, translate_wake) {
+        if !translator.program().exists() {
+            println!("  [translate] {} が見つかりません（訳すときに失敗します）", translator.program().display());
+        }
+        println!("  descriptions are translated with {}", translator.program().display());
+        spawn_translator(state.clone(), translator, woken);
+    }
 
     let app = Router::new()
         .route("/", get(index))
@@ -337,6 +379,7 @@ async fn main() -> Result<()> {
         .route("/api/search/writer", get(api_search_writer))
         .route("/api/writer/instagram", get(api_writer_instagram))
         .route("/api/search/track", get(api_search_track))
+        .route("/api/note", get(api_note))
         .route("/api/suggest/writers", get(api_suggest_writers))
         .route("/api/suggest/artists", get(api_suggest_artists))
         .route("/api/suggest/tracks", get(api_suggest_tracks))
@@ -831,6 +874,7 @@ fn empty_detail(artist: String, track: String) -> SongDetail {
         monthly_plays: None,
         note: None,
         editable: false,
+        translation: None,
     }
 }
 
@@ -874,6 +918,7 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: b
     };
 
     let found = !credits.is_empty() || track_data.is_some();
+    let translation = translation_status(st, note.as_ref());
 
     Ok(SongDetail {
         artist: artist.to_string(),
@@ -889,7 +934,34 @@ async fn build_song_detail(st: &Shared, artist: &str, track: &str, with_plays: b
         monthly_plays,
         note,
         editable: st.edit_token.is_some(),
+        translation,
     })
+}
+
+/// 曲の説明と、その日本語訳の様子（説明を保存したあと、訳が入るまでブラウザが見に来る）
+#[derive(Serialize)]
+struct NoteState {
+    note: Option<TrackNote>,
+    translation: Option<&'static str>,
+}
+
+async fn api_note(State(st): State<Shared>, Query(q): Query<SongQuery>) -> ApiResult<NoteState> {
+    let note = st.db.lock().unwrap().get_track_note(&q.artist, &q.track)?;
+    let translation = translation_status(&st, note.as_ref());
+    Ok(Json(NoteState { note, translation }))
+}
+
+/// SongDetail::translation
+fn translation_status(st: &AppState, note: Option<&TrackNote>) -> Option<&'static str> {
+    let note = note?;
+    let source = note.description.as_deref()?;
+    if note.description_ja.is_some() {
+        return None;
+    }
+    let translate = st.translate.as_ref()?;
+    let key = (note.artist.clone(), note.track.clone());
+    let failed = translate.failures.lock().unwrap().get(&key).is_some_and(|f| f.source == source);
+    Some(if failed { "failed" } else { "pending" })
 }
 
 /// リリース日の前日・当日・翌日に出た他の Title/Pre 曲（TUIの Around-The-Day Drops と同じ）
@@ -1128,6 +1200,10 @@ async fn api_edit_note(
     let result = db
         .set_track_description(&req.artist, &req.track, non_empty(&req.description))
         .and_then(|_| db.get_track_note(&req.artist, &req.track));
+    drop(db);
+    if let Some(translate) = &st.translate {
+        let _ = translate.wake.send(());
+    }
     match result {
         Ok(note) => Json(note).into_response(),
         Err(e) => AppError(e).into_response(),
@@ -1312,6 +1388,77 @@ async fn api_edit_credits(
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => AppError(e).into_response(),
     }
+}
+
+// ========== 曲の説明の日本語訳 ==========
+
+/// 訳すものが無いときに、念のため見直す間隔（起こされればすぐ動く）
+const TRANSLATE_RECHECK: Duration = Duration::from_secs(60 * 60);
+
+/// 訳せなかったときに、やり直すまで待つ長さ（失敗した回数ごと。最後のものを繰り返す）
+const TRANSLATE_RETRY: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(10 * 60),
+    Duration::from_secs(60 * 60),
+    Duration::from_secs(6 * 60 * 60),
+];
+
+/// 日本語訳の無い説明を、1件ずつ Claude Code で訳して入れる。
+/// 説明が書き換わると起こされる。訳せなかったものは TRANSLATE_RETRY だけ待ってやり直す
+fn spawn_translator(st: Shared, translator: ClaudeTranslator, woken: mpsc::Receiver<()>) {
+    std::thread::spawn(move || {
+        let Some(state) = st.translate.as_ref() else { return };
+        loop {
+            let pending = st.db.lock().unwrap().untranslated_descriptions().unwrap_or_else(|e| {
+                eprintln!("translate: {e:#}");
+                Vec::new()
+            });
+            let mut wait = TRANSLATE_RECHECK;
+            for (artist, track, source) in pending {
+                let key = (artist, track);
+                let waiting = state.failures.lock().unwrap().get(&key).and_then(|f| {
+                    (f.source == source).then(|| f.retry_at.saturating_duration_since(Instant::now()))
+                });
+                if let Some(left) = waiting.filter(|left| !left.is_zero()) {
+                    wait = wait.min(left);
+                    continue;
+                }
+                let (artist, track) = &key;
+                match translator.translate(&source) {
+                    Ok(ja) => {
+                        state.failures.lock().unwrap().remove(&key);
+                        match st.db.lock().unwrap().set_description_ja(artist, track, &source, &ja) {
+                            Ok(true) => println!("translate: {artist} - {track}"),
+                            // 訳している間に説明が書き換わった。次の周で訳し直す
+                            Ok(false) => wait = Duration::ZERO,
+                            Err(e) => eprintln!("translate: {artist} - {track}: {e:#}"),
+                        }
+                    }
+                    Err(e) => {
+                        let mut failures = state.failures.lock().unwrap();
+                        let attempts = failures
+                            .get(&key)
+                            .filter(|f| f.source == source)
+                            .map_or(0, |f| f.attempts)
+                            + 1;
+                        let delay = TRANSLATE_RETRY[(attempts as usize - 1).min(TRANSLATE_RETRY.len() - 1)];
+                        eprintln!(
+                            "translate: {artist} - {track}: {e:#} (retry in {}m)",
+                            delay.as_secs() / 60
+                        );
+                        wait = wait.min(delay);
+                        failures.insert(key, TranslateFailure { source, attempts, retry_at: Instant::now() + delay });
+                    }
+                }
+            }
+            match woken.recv_timeout(wait) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            // 続けて起こされた分はまとめて1周で済ませる
+            while woken.try_recv().is_ok() {}
+        }
+    });
 }
 
 /// ListenBrainz の再生を1分ごとに取り込む（TUI を閉じている間も）

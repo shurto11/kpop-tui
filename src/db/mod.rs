@@ -131,6 +131,8 @@ impl Database {
                 artist TEXT NOT NULL,
                 track TEXT NOT NULL,
                 description TEXT,
+                -- description の日本語訳（kpop-web が訳して入れる）
+                description_ja TEXT,
                 credits_text TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (artist, track)
@@ -165,6 +167,11 @@ impl Database {
 
         // マイグレーション: genres カラム追加
         self.migrate_add_genres()?;
+
+        // マイグレーション: track_note に description_ja カラム追加
+        if !self.has_column("track_note", "description_ja")? {
+            self.conn.execute("ALTER TABLE track_note ADD COLUMN description_ja TEXT", [])?;
+        }
 
         // マイグレーション: アーティスト名正規化（括弧内韓国語除去）
         self.migrate_normalize_artist_names()?;
@@ -941,17 +948,22 @@ impl Database {
         if !self.has_table("track_note")? {
             return Ok(None);
         }
+        // description_ja の無い DB（読み取り専用で開いた古い写し）では訳が無いものとして読む
+        let ja = if self.has_column("track_note", "description_ja")? { "description_ja" } else { "NULL" };
         let result = self.conn.query_row(
-            "SELECT artist, track, description, credits_text, updated_at FROM track_note
-             WHERE artist = ?1 AND track = ?2",
+            &format!(
+                "SELECT artist, track, description, {ja}, credits_text, updated_at FROM track_note
+                 WHERE artist = ?1 AND track = ?2"
+            ),
             params![artist, track],
             |row| {
                 Ok(TrackNote {
                     artist: row.get(0)?,
                     track: row.get(1)?,
                     description: row.get(2)?,
-                    credits_text: row.get(3)?,
-                    updated_at: row.get(4)?,
+                    description_ja: row.get(3)?,
+                    credits_text: row.get(4)?,
+                    updated_at: row.get(5)?,
                 })
             },
         );
@@ -970,6 +982,14 @@ impl Database {
         )?)
     }
 
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |row| row.get(0),
+        )?)
+    }
+
     /// その曲が DB にあるか（クレジットか TrackData のどちらかがあれば）
     pub fn song_exists(&self, artist: &str, track: &str) -> Result<bool> {
         Ok(self.conn.query_row(
@@ -980,12 +1000,39 @@ impl Database {
         )?)
     }
 
-    /// 曲の説明を書き換える。None なら消す
+    /// 曲の説明を書き換える。None なら消す。
+    /// 中身が変わったら日本語訳を消す（kpop-web が訳し直す）。同じ文章で保存し直しただけなら訳は残す
     pub fn set_track_description(&self, artist: &str, track: &str, description: Option<&str>) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        self.conn.execute(
+            "UPDATE track_note SET description_ja = NULL
+             WHERE artist = ?1 AND track = ?2 AND description IS NOT ?3 AND description_ja IS NOT NULL",
+            params![artist, track, description],
+        )?;
         self.set_note_column(artist, track, "description", description)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// 日本語訳がまだ無い説明（artist, track, 説明）。新しく書いたものから
+    pub fn untranslated_descriptions(&self) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT artist, track, description FROM track_note
+             WHERE description IS NOT NULL AND description_ja IS NULL
+             ORDER BY updated_at DESC, artist, track",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 説明の日本語訳を入れる。訳している間に説明が書き換わっていたら（source と違えば）入れずに false
+    pub fn set_description_ja(&self, artist: &str, track: &str, source: &str, ja: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE track_note SET description_ja = ?4
+             WHERE artist = ?1 AND track = ?2 AND description = ?3",
+            params![artist, track, source, ja],
+        )?;
+        Ok(n > 0)
     }
 
     /// track_note の1列を書き換える。説明もクレジットの原文も無くなったら行ごと消す
@@ -2585,6 +2632,66 @@ mod track_note_tests {
 
         let db = Database::open_readonly(&path).unwrap();
         assert!(db.get_track_note("IVE", "I AM").unwrap().is_none());
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn translation_follows_the_description() {
+        let db = db_with_song();
+        db.set_track_description("IVE", "I AM", Some("원문")).unwrap();
+        assert_eq!(
+            db.untranslated_descriptions().unwrap(),
+            vec![("IVE".to_string(), "I AM".to_string(), "원문".to_string())]
+        );
+
+        assert!(db.set_description_ja("IVE", "I AM", "원문", "原文").unwrap());
+        assert!(db.untranslated_descriptions().unwrap().is_empty());
+        let note = db.get_track_note("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(note.description_ja.as_deref(), Some("原文"));
+
+        // 同じ文章で保存し直しただけなら訳は残す
+        db.set_track_description("IVE", "I AM", Some("원문")).unwrap();
+        let note = db.get_track_note("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(note.description_ja.as_deref(), Some("原文"));
+
+        // 書き換えたら訳は消え、訳し直す対象に戻る。前の文章の訳は入れない
+        db.set_track_description("IVE", "I AM", Some("새 원문")).unwrap();
+        let note = db.get_track_note("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(note.description_ja, None);
+        assert!(!db.set_description_ja("IVE", "I AM", "원문", "原文").unwrap());
+        assert_eq!(db.untranslated_descriptions().unwrap().len(), 1);
+
+        // 説明を消したら行ごと消える（訳だけ残らない）
+        assert!(db.set_description_ja("IVE", "I AM", "새 원문", "新しい原文").unwrap());
+        db.set_track_description("IVE", "I AM", None).unwrap();
+        assert!(db.get_track_note("IVE", "I AM").unwrap().is_none());
+    }
+
+    #[test]
+    fn track_note_without_description_ja_is_migrated() {
+        let dir = std::env::temp_dir().join(format!("kpop-note-ja-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("before-ja.db");
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE track_note (artist TEXT NOT NULL, track TEXT NOT NULL, description TEXT,
+                   credits_text TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (artist, track));
+                 INSERT INTO track_note (artist, track, description) VALUES ('NMIXX', 'Heavy Serenade', '원문');",
+            )
+            .unwrap();
+
+        // 読み取り専用（マイグレーションしない）でも読める
+        let db = Database::open_readonly(&path).unwrap();
+        let note = db.get_track_note("NMIXX", "Heavy Serenade").unwrap().unwrap();
+        assert_eq!((note.description.as_deref(), note.description_ja), (Some("원문"), None));
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.untranslated_descriptions().unwrap().len(), 1);
+        assert!(db.set_description_ja("NMIXX", "Heavy Serenade", "원문", "原文").unwrap());
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

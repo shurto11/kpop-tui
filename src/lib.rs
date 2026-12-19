@@ -10,6 +10,7 @@ pub mod ranking;
 pub mod scraper;
 pub mod spotify;
 pub mod sync;
+pub mod translate;
 pub mod tui;
 
 use std::path::PathBuf;

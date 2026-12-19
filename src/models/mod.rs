@@ -42,6 +42,8 @@ pub struct TrackNote {
     pub artist: String,
     pub track: String,
     pub description: Option<String>,
+    /// description の日本語訳（kpop-web が Claude Code で訳す）。説明を書き換えると消え、訳し直される
+    pub description_ja: Option<String>,
     /// クレジット欄に貼った原文。これを読み取って credit_data を書き換える
     pub credits_text: Option<String>,
     pub updated_at: Option<String>,
@@ -228,6 +230,9 @@ pub struct Config {
     /// サーバー側（kpop-web）: TUI からの書き込みと同期を受け付ける
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebConfig>,
+    /// サーバー側（kpop-web）: ブラウザで貼った曲の説明を Claude Code で日本語に訳す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<TranslateConfig>,
 }
 
 impl Config {
@@ -252,6 +257,18 @@ impl Config {
         self.web_token()?;
         self.web.as_ref().map(|w| w.edit_token.as_str()).filter(|t| !t.is_empty())
     }
+
+    /// 曲の説明を訳すときに使う claude コマンド。
+    /// DB の正を持っていない（web_token が無い）・設定が無い・空なら None（訳さない）
+    pub fn translate_claude(&self) -> Option<&str> {
+        self.web_token()?;
+        self.translate.as_ref().map(|t| t.claude.as_str()).filter(|c| !c.is_empty())
+    }
+
+    /// 訳すときのモデル（claude --model に渡す）。空なら None（Claude Code の既定）
+    pub fn translate_model(&self) -> Option<&str> {
+        self.translate.as_ref().map(|t| t.model.as_str()).filter(|m| !m.is_empty())
+    }
 }
 
 /// TUI がつなぐサーバー
@@ -272,6 +289,18 @@ pub struct WebConfig {
     /// 空ならブラウザからは書けない
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub edit_token: String,
+}
+
+/// 曲の説明の日本語訳（kpop-web）。Claude Code（claude -p）をサブプロセスで動かして訳す。
+/// claude はあらかじめサーバーでログインしておく（web/README.md の「説明の日本語訳」）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TranslateConfig {
+    /// claude コマンドのパス。systemd から動かすので PATH に頼らず絶対パスで書く。空なら訳さない
+    #[serde(default)]
+    pub claude: String,
+    /// claude --model に渡すモデル（例: "sonnet"）。空なら Claude Code の既定
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -303,6 +332,7 @@ impl Default for Config {
             listenbrainz: None,
             server: None,
             web: None,
+            translate: None,
         }
     }
 }
