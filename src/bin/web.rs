@@ -34,7 +34,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use kpop_tui::db::Database;
-use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, TrackNote, WriterData};
+use kpop_tui::markdown;
+use kpop_tui::models::{ArtistData, Config, CreditData, GenreNote, TrackData, TrackNote, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::scraper::GeniusApi;
@@ -379,6 +380,8 @@ async fn main() -> Result<()> {
         .route("/api/writer/instagram", get(api_writer_instagram))
         .route("/api/search/track", get(api_search_track))
         .route("/api/note", get(api_note))
+        .route("/api/genres", get(api_genres))
+        .route("/api/genre", get(api_genre))
         .route("/api/suggest/writers", get(api_suggest_writers))
         .route("/api/suggest/artists", get(api_suggest_artists))
         .route("/api/suggest/tracks", get(api_suggest_tracks))
@@ -390,6 +393,8 @@ async fn main() -> Result<()> {
         .route(sync::PATH_PLAYS, get(api_sync_plays))
         .route("/api/edit/check", get(api_edit_check))
         .route("/api/edit/note", put(api_edit_note))
+        .route("/api/edit/track-genres", put(api_edit_track_genres))
+        .route("/api/edit/genre-note", put(api_edit_genre_note))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
@@ -498,6 +503,74 @@ async fn api_view_artists(State(st): State<Shared>) -> ApiResult<Vec<ArtistData>
 async fn api_view_writers(State(st): State<Shared>) -> ApiResult<Vec<WriterData>> {
     let db = st.db.lock().unwrap();
     Ok(Json(db.get_writers()?))
+}
+
+// ========== ジャンル ==========
+
+/// View > Genre の1行
+#[derive(Serialize)]
+struct GenreSummary {
+    genre: String,
+    /// そのジャンルの曲の数
+    songs: i64,
+    /// 説明を書いてあるか
+    has_note: bool,
+}
+
+/// ジャンルの説明。html は description（Markdown）を HTML にしたもの（危ないものは落としてある）
+#[derive(Serialize)]
+struct GenreNoteView {
+    description: String,
+    html: String,
+    updated_at: Option<String>,
+}
+
+impl From<GenreNote> for GenreNoteView {
+    fn from(note: GenreNote) -> Self {
+        Self { html: markdown::to_html(&note.description), description: note.description, updated_at: note.updated_at }
+    }
+}
+
+/// ジャンルのページ
+#[derive(Serialize)]
+struct GenreDetail {
+    genre: String,
+    note: Option<GenreNoteView>,
+    songs: Vec<TrackRow>,
+    /// ブラウザから書き込めるか（[web] edit_token があるか）
+    editable: bool,
+}
+
+/// ジャンルの一覧。曲の多い順（同じなら名前順）
+async fn api_genres(State(st): State<Shared>) -> ApiResult<Vec<GenreSummary>> {
+    let db = st.db.lock().unwrap();
+    let noted: HashSet<String> = db.genre_note_names()?.into_iter().collect();
+    let mut rows: Vec<GenreSummary> = db
+        .genre_counts()?
+        .into_iter()
+        .map(|(genre, songs)| GenreSummary { has_note: noted.contains(&genre), genre, songs })
+        .collect();
+    rows.sort_by(|a, b| b.songs.cmp(&a.songs).then_with(|| a.genre.to_lowercase().cmp(&b.genre.to_lowercase())));
+    Ok(Json(rows))
+}
+
+/// ジャンルのページ（説明と曲）。曲も説明も無いジャンルでも空で返す
+async fn api_genre(State(st): State<Shared>, Query(q): Query<NameQuery>) -> ApiResult<GenreDetail> {
+    let (all, songs, note) = {
+        let db = st.db.lock().unwrap();
+        (db.get_all_track_data()?, db.genre_songs(&q.name)?, db.get_genre_note(&q.name)?)
+    };
+    let counts = play_counts(&st, &all)?;
+    let songs = songs
+        .into_iter()
+        .map(|t| TrackRow { plays: plays_of(&counts, &t.artist, &t.track), track: t })
+        .collect();
+    Ok(Json(GenreDetail {
+        genre: q.name,
+        note: note.map(Into::into),
+        songs,
+        editable: st.edit_token.is_some(),
+    }))
 }
 
 /// WriterData に登録済みの名前一覧（一覧表示で太字にするため）
@@ -1128,8 +1201,12 @@ fn sync_plays(st: &AppState) -> Result<std::sync::MutexGuard<'_, PlayDb>> {
 // 送ってよいか確かめ（preflight）、kpop-web は CORS を許していないので本体は送られない。
 // そのうえで edit_token を Bearer で要る。
 
-/// 説明・Full Credits の長さの上限（文字数）
+/// 説明・Full Credits・ジャンルの説明の長さの上限（文字数）
 const MAX_NOTE_CHARS: usize = 20_000;
+/// 1曲のジャンルの数の上限
+const MAX_GENRES: usize = 20;
+/// ジャンル名の長さの上限（文字数）
+const MAX_GENRE_CHARS: usize = 40;
 
 /// /api/edit/* の入り口。ブラウザから書けない設定なら 404、token が合わなければ 401
 fn authorize_edit(st: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
@@ -1212,6 +1289,101 @@ async fn api_edit_note(
     }
     match result {
         Ok(note) => Json(note).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EditTrackGenresRequest {
+    artist: String,
+    track: String,
+    /// 曲のジャンル（並びのまま保存する）。空なら消す
+    genres: Vec<String>,
+}
+
+/// ジャンル名を整える（前後の空白と頭の # を落とす）。
+/// track_data.genres はカンマ区切りなので、カンマを含む名前は断る
+fn clean_genre(name: &str) -> std::result::Result<Option<String>, &'static str> {
+    let name = name.trim().trim_start_matches('#').trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.contains(',') || name.chars().any(char::is_control) {
+        return Err("genre must not contain commas or control characters");
+    }
+    if name.chars().count() > MAX_GENRE_CHARS {
+        return Err("genre is too long");
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// 曲のジャンルだけを書き換える（TrackData のほかの列には触らない）。返すのは書き換えたあとのジャンル
+async fn api_edit_track_genres(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<EditTrackGenresRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    let mut genres: Vec<String> = Vec::new();
+    for name in &req.genres {
+        match clean_genre(name) {
+            // 大文字・小文字だけ違うものは1つにする（最初のものを残す）
+            Ok(Some(g)) if !genres.iter().any(|x| x.to_lowercase() == g.to_lowercase()) => genres.push(g),
+            Ok(_) => {}
+            Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+        }
+    }
+    if genres.len() > MAX_GENRES {
+        return error_response(StatusCode::BAD_REQUEST, "too many genres");
+    }
+    let db = st.db.lock().unwrap();
+    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
+        return denied;
+    }
+    let result = db
+        .set_track_genres(&req.artist, &req.track, &genres)
+        .and_then(|_| db.get_song_add(&req.artist, &req.track));
+    match result {
+        Ok(td) => Json(serde_json::json!({ "genres": td.and_then(|t| t.genres).unwrap_or_default() })).into_response(),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EditGenreNoteRequest {
+    genre: String,
+    /// Markdown。空なら消す
+    #[serde(default)]
+    description: String,
+}
+
+/// ジャンルの説明を書き換える。曲か説明のあるジャンルだけ（無ければ 404）。返すのは書き換えたあとの説明（消えたら null）
+async fn api_edit_genre_note(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<EditGenreNoteRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    if req.description.chars().count() > MAX_NOTE_CHARS {
+        return error_response(StatusCode::BAD_REQUEST, "description is too long");
+    }
+    // Markdown は頭の字下げにも意味があるので、落とすのは末尾の空白だけ
+    let description = Some(req.description.trim_end()).filter(|d| !d.trim().is_empty());
+    let db = st.db.lock().unwrap();
+    let result = (|| {
+        if !db.genre_counts()?.iter().any(|(g, _)| *g == req.genre) {
+            return Ok(None);
+        }
+        db.set_genre_description(&req.genre, description)?;
+        Ok(Some(db.get_genre_note(&req.genre)?.map(GenreNoteView::from)))
+    })();
+    match result {
+        Ok(Some(note)) => Json(note).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "genre not found"),
         Err(e) => AppError(e).into_response(),
     }
 }

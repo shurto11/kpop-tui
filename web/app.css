@@ -207,6 +207,9 @@ main {
 .kv dd { margin: 0; overflow-wrap: anywhere; }
 
 .genre { color: var(--accent); }
+.genre-link { color: var(--accent); }
+.genre-link:hover { text-decoration: underline; }
+.song-head .genre-title { color: var(--accent); font-size: 17px; font-weight: 600; }
 
 .badge {
   display: inline-block;
@@ -494,6 +497,78 @@ td.known, td.known .link-row { font-weight: 700; }
 .editor textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(14, 116, 144, 0.12); }
 
 .edit-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.edit-hint { font-size: 12px; color: var(--fg-faint); }
+
+/* 曲のジャンルの編集（タグ・入力欄・候補） */
+.editor input[type=text] {
+  width: 100%;
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 16px; /* iOSの自動ズーム防止 */
+  color: var(--fg);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  outline: none;
+}
+.editor input[type=text]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(14, 116, 144, 0.12); }
+.genre-chips, .genre-candidates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.genre-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 10px;
+  color: var(--accent);
+  background: #eaf5f8;
+  border: 1px solid #b9dde6;
+  border-radius: 999px;
+}
+.genre-chip button {
+  padding: 0 6px;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.2;
+  color: var(--fg-faint);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.genre-chip button:hover { color: var(--red); }
+.genre-candidate {
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg-dim);
+  background: #fff;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.genre-candidate:hover { color: var(--accent); border-color: var(--accent); }
+
+/* ジャンルの説明（Markdown） */
+.markdown { line-height: 1.7; overflow-wrap: anywhere; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4 {
+  margin: 1.2em 0 0.4em;
+  font-size: 15px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--fg);
+}
+.markdown h1 { font-size: 18px; }
+.markdown h2 { font-size: 16px; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown pre, .markdown table { margin: 0.6em 0; }
+.markdown ul, .markdown ol { padding-left: 1.4em; }
+.markdown a { color: var(--accent); text-decoration: underline; }
+.markdown code { padding: 1px 4px; background: var(--bg-elev2); border-radius: 4px; }
+.markdown pre { padding: 10px 12px; overflow-x: auto; background: var(--bg-elev2); border-radius: 6px; }
+.markdown pre code { padding: 0; background: none; }
+.markdown blockquote { padding-left: 12px; color: var(--fg-dim); border-left: 3px solid var(--border); }
+.markdown table { border-collapse: collapse; }
+.markdown th, .markdown td { padding: 4px 10px; border: 1px solid var(--border); }
+.markdown img { max-width: 100%; }
 .btn {
   padding: 7px 14px;
   font: inherit;

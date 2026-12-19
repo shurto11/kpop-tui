@@ -49,6 +49,15 @@ pub struct TrackNote {
     pub updated_at: Option<String>,
 }
 
+/// ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）。ジャンルごとに1行
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenreNote {
+    /// track_data.genres に書いたままの名前（大文字・小文字も区別する）
+    pub genre: String,
+    pub description: String,
+    pub updated_at: Option<String>,
+}
+
 /// トラックデータ（曲ごとに1行）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackData {

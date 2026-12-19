@@ -46,6 +46,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 anyhow = "1"
 thiserror = "2"
 
+# Markdown（ブラウザ版のジャンルの説明）
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
 # Utils
 regex = "1"
 chrono = "0.4"

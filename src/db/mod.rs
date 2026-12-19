@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::models::{ArtistData, TrackData, TrackNote, CreditData, WriterData, parse_genres, genres_to_string};
+use crate::models::{ArtistData, GenreNote, TrackData, TrackNote, CreditData, WriterData, parse_genres, genres_to_string};
 use crate::ranking::WriterCredit;
 
 pub struct Database {
@@ -11,7 +11,7 @@ pub struct Database {
 }
 
 /// 変えると sync_rev が進むテーブル（TUI に写すデータ全部）
-const SYNCED_TABLES: [&str; 8] = [
+const SYNCED_TABLES: [&str; 9] = [
     "credit_data",
     "track_data",
     "artist_data",
@@ -20,6 +20,7 @@ const SYNCED_TABLES: [&str; 8] = [
     "aka_dismissed",
     "writer_genius",
     "track_note",
+    "genre_note",
 ];
 
 impl Database {
@@ -135,6 +136,13 @@ impl Database {
                 credits_text TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (artist, track)
+            );
+
+            -- ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）。genre は track_data.genres に書いたままの名前
+            CREATE TABLE IF NOT EXISTS genre_note (
+                genre TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
             -- インデックス
@@ -1240,6 +1248,99 @@ impl Database {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// 曲のジャンルだけを書き換える（ブラウザ版）。空なら消す。
+    /// TrackData の行が無い曲には、ジャンルだけの行を作る（Release などは未設定のまま）
+    pub fn set_track_genres(&self, artist: &str, track: &str, genres: &[String]) -> Result<()> {
+        if genres.is_empty() {
+            self.conn.execute(
+                "UPDATE track_data SET genres = NULL WHERE artist = ?1 AND track = ?2 AND genres IS NOT NULL",
+                params![artist, track],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO track_data (track, artist, is_title, is_prerelease, is_aoty, is_soty, genres)
+                 VALUES (?1, ?2, 0, 0, 0, 0, ?3)
+                 ON CONFLICT(track, artist) DO UPDATE SET genres = excluded.genres",
+                params![track, artist, genres_to_string(genres)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// そのジャンルの曲（View > TrackData と同じ並び。同じ曲は最初の1行だけ）。ジャンル名は書いたままで比べる
+    pub fn genre_songs(&self, genre: &str) -> Result<Vec<TrackData>> {
+        let mut seen = std::collections::HashSet::new();
+        Ok(self
+            .get_all_track_data()?
+            .into_iter()
+            .filter(|t| t.genres.as_ref().is_some_and(|g| g.iter().any(|g| g == genre)))
+            .filter(|t| seen.insert((t.artist.clone(), t.track.clone())))
+            .collect())
+    }
+
+    /// ジャンルごとの曲数（genre_songs と同じ数え方）。説明だけあるジャンルは 0 曲で入る。名前順
+    pub fn genre_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut counts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in self.get_all_track_data()? {
+            if !seen.insert((t.artist.clone(), t.track.clone())) {
+                continue;
+            }
+            for g in t.genres.unwrap_or_default() {
+                *counts.entry(g).or_default() += 1;
+            }
+        }
+        for name in self.genre_note_names()? {
+            counts.entry(name).or_default();
+        }
+        Ok(counts.into_iter().collect())
+    }
+
+    /// 説明のあるジャンル
+    pub fn genre_note_names(&self) -> Result<Vec<String>> {
+        if !self.has_table("genre_note")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare("SELECT genre FROM genre_note ORDER BY genre")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// ジャンルの説明。genre_note の無い古い DB（読み取り専用で開いた写し）でも None
+    pub fn get_genre_note(&self, genre: &str) -> Result<Option<GenreNote>> {
+        if !self.has_table("genre_note")? {
+            return Ok(None);
+        }
+        let result = self.conn.query_row(
+            "SELECT genre, description, updated_at FROM genre_note WHERE genre = ?1",
+            [genre],
+            |row| Ok(GenreNote { genre: row.get(0)?, description: row.get(1)?, updated_at: row.get(2)? }),
+        );
+        match result {
+            Ok(note) => Ok(Some(note)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// ジャンルの説明を書き換える。None なら消す
+    pub fn set_genre_description(&self, genre: &str, description: Option<&str>) -> Result<()> {
+        match description {
+            Some(description) => {
+                self.conn.execute(
+                    "INSERT INTO genre_note (genre, description, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
+                     ON CONFLICT(genre) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at
+                     WHERE genre_note.description IS NOT excluded.description",
+                    params![genre, description],
+                )?;
+            }
+            None => {
+                self.conn.execute("DELETE FROM genre_note WHERE genre = ?1", [genre])?;
+            }
+        }
+        Ok(())
     }
 
     /// 全ジャンル名を取得（サジェスト用）
@@ -2540,5 +2641,115 @@ mod track_note_tests {
         assert!(db.set_description_ja("NMIXX", "Heavy Serenade", "원문", "原文").unwrap());
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod genre_tests {
+    use super::*;
+
+    /// IVE - I AM（BPM などの TrackData あり）と IVE - Kitsch（TrackData なし）
+    fn db_with_songs() -> Database {
+        let db = Database::open(":memory:").unwrap();
+        for (track, date) in [("I AM", "2023-04-10"), ("Kitsch", "2023-03-27")] {
+            let mut song = CreditData::new("IVE".into(), track.into());
+            song.date = Some(date.into());
+            song.role = Some("composer".into());
+            song.name = Some("Ryan S. Jhun".into());
+            db.insert_song(&song).unwrap();
+        }
+        let mut td = TrackData::new("I AM".into(), "IVE".into());
+        td.bpm = Some("122".into());
+        td.is_title = true;
+        td.genres = Some(vec!["Pop".into()]);
+        db.upsert_song_add(&td).unwrap();
+        db
+    }
+
+    #[test]
+    fn genres_are_changed_without_touching_the_rest_of_track_data() {
+        let db = db_with_songs();
+        let rev = db.rev().unwrap();
+        db.set_track_genres("IVE", "I AM", &["Pop".into(), "EDM".into()]).unwrap();
+        assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
+        let td = db.get_song_add("IVE", "I AM").unwrap().unwrap();
+        assert_eq!(td.genres, Some(vec!["Pop".to_string(), "EDM".to_string()]));
+        assert_eq!((td.bpm.as_deref(), td.is_title), (Some("122"), true), "ほかの列はそのまま");
+
+        db.set_track_genres("IVE", "I AM", &[]).unwrap();
+        let td = db.get_song_add("IVE", "I AM").unwrap().unwrap();
+        assert_eq!((td.genres, td.bpm.as_deref()), (None, Some("122")), "空なら消すが行は残す");
+    }
+
+    #[test]
+    fn genres_make_a_track_data_row_when_there_is_none() {
+        let db = db_with_songs();
+        db.set_track_genres("IVE", "Kitsch", &[]).unwrap();
+        assert!(db.get_song_add("IVE", "Kitsch").unwrap().is_none(), "空なら行を作らない");
+
+        db.set_track_genres("IVE", "Kitsch", &["HIPHOP".into()]).unwrap();
+        let td = db.get_song_add("IVE", "Kitsch").unwrap().unwrap();
+        assert_eq!(td.genres, Some(vec!["HIPHOP".to_string()]));
+        assert!(!td.is_title && !td.is_prerelease && !td.is_aoty && !td.is_soty, "Release などは未設定");
+    }
+
+    #[test]
+    fn songs_and_counts_by_genre() {
+        let db = db_with_songs();
+        db.set_track_genres("IVE", "Kitsch", &["HIPHOP".into(), "Pop".into()]).unwrap();
+        // 同じ曲が別の日付でも入っている（View > TrackData では2行）
+        let mut again = CreditData::new("IVE".into(), "Kitsch".into());
+        again.date = Some("2023-04-10".into());
+        again.role = Some("lyricist".into());
+        again.name = Some("Someone".into());
+        db.insert_song(&again).unwrap();
+
+        let tracks = |g: &str| db.genre_songs(g).unwrap().into_iter().map(|t| t.track).collect::<Vec<_>>();
+        assert_eq!(tracks("Pop"), ["Kitsch", "I AM"], "View > TrackData と同じ並びで、同じ曲は1回");
+        assert_eq!(tracks("HIPHOP"), ["Kitsch"]);
+        assert!(tracks("pop").is_empty(), "名前は書いたままで比べる");
+
+        db.set_genre_description("Ballad", Some("ゆっくり")).unwrap();
+        assert_eq!(
+            db.genre_counts().unwrap(),
+            [("Ballad".to_string(), 0), ("HIPHOP".to_string(), 1), ("Pop".to_string(), 2)],
+            "説明だけのジャンルも 0 曲で入る"
+        );
+    }
+
+    #[test]
+    fn genre_description_is_saved_and_cleared() {
+        let db = db_with_songs();
+        assert!(db.get_genre_note("Pop").unwrap().is_none());
+
+        let rev = db.rev().unwrap();
+        db.set_genre_description("Pop", Some("# Pop\n明るい")).unwrap();
+        assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
+        assert_eq!(db.get_genre_note("Pop").unwrap().unwrap().description, "# Pop\n明るい");
+        assert_eq!(db.genre_note_names().unwrap(), ["Pop"]);
+
+        let rev = db.rev().unwrap();
+        db.set_genre_description("Pop", Some("# Pop\n明るい")).unwrap();
+        assert_eq!(db.rev().unwrap(), rev, "同じ文章で保存し直しただけなら書き込まない");
+
+        db.set_genre_description("Pop", None).unwrap();
+        assert!(db.get_genre_note("Pop").unwrap().is_none());
+    }
+
+    #[test]
+    fn old_database_without_genre_note_reads_as_none() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE credit_data (id INTEGER PRIMARY KEY, artist TEXT, label TEXT, date TEXT, album TEXT,
+                 track TEXT, role TEXT, name TEXT, count INTEGER, created_at TEXT);
+             CREATE TABLE track_data (id INTEGER PRIMARY KEY, track TEXT, artist TEXT, duration INTEGER, bpm TEXT,
+                 spotify TEXT, is_title BOOLEAN, is_prerelease BOOLEAN, is_aoty BOOLEAN, is_soty BOOLEAN, genres TEXT);
+             CREATE TABLE artist_data (id INTEGER PRIMARY KEY, artist TEXT, label TEXT, memo TEXT, sort_order INTEGER);",
+        )
+        .unwrap();
+        let db = Database { conn };
+        assert!(db.get_genre_note("Pop").unwrap().is_none());
+        assert!(db.genre_note_names().unwrap().is_empty());
+        assert!(db.genre_counts().unwrap().is_empty());
     }
 }

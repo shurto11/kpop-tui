@@ -87,6 +87,18 @@ function fmtGenres(genres) {
   return genres && genres.length ? genres.map((g) => `#${g}`).join(' ') : '';
 }
 
+function genreLink(genre) {
+  return `#/genre/${encodeURIComponent(genre)}`;
+}
+
+/** ジャンルを #Pop のリンクにして並べる（ジャンルのページへ） */
+function genreLinks(genres) {
+  return (genres || []).flatMap((g, i) => [
+    i ? ' ' : null,
+    el('a', { href: genreLink(g), class: 'genre-link', text: `#${g}` }),
+  ]).filter(Boolean);
+}
+
 /** 再生回数。0回は空欄（TUIと同じ） */
 function fmtPlays(n) {
   return n ? String(n) : '';
@@ -160,7 +172,8 @@ function dataTable(cols, rows, cellsOf, textOf) {
         const spec = typeof cell === 'object' && cell !== null ? cell : { text: cell };
         const cls = [cols[i].cls || '', spec.cls || ''].filter(Boolean).join(' ');
         const td = el('td', { class: cls });
-        if (spec.href) td.append(el('a', { href: spec.href, class: 'link-row', text: spec.text ?? '' }));
+        if (spec.nodes) td.append(...spec.nodes);
+        else if (spec.href) td.append(el('a', { href: spec.href, class: 'link-row', text: spec.text ?? '' }));
         else td.textContent = spec.text ?? '';
         tr.append(td);
       });
@@ -269,7 +282,7 @@ function filterableTable(opts) {
 
 /* ========== 曲詳細（Home / 曲検索 共通） ========== */
 
-function trackDataPanel(d) {
+function trackDataPanel(d, refresh) {
   const td = d.track_data;
   const credit = d.credits[0] || {};
   if (!td && !d.credits.length) {
@@ -285,8 +298,10 @@ function trackDataPanel(d) {
   add('Album', credit.album || '', td && td.is_aoty ? 'gold' : '');
   add('Label', d.artist_label || '');
   add('Date', credit.date || '');
+  if (td && td.genres && td.genres.length) {
+    dl.append(el('dt', { text: 'Genre' }), el('dd', { class: 'genre' }, genreLinks(td.genres)));
+  }
   if (td) {
-    add('Genre', fmtGenres(td.genres), 'genre');
     add('Duration', fmtDuration(td.duration));
     add('BPM', td.bpm || '');
     add('Release', fmtRelease(td));
@@ -305,7 +320,16 @@ function trackDataPanel(d) {
       el('a', { class: 'spotify-link', href: td.spotify, target: '_blank', rel: 'noopener' }, '▶ Spotifyで開く')
     );
   }
-  return panel('TrackData', null, body);
+  const slot = el('div', null, body);
+  const editBtn = d.editable ? editButton('✎ ジャンル') : null;
+  if (editBtn) {
+    const close = () => { editBtn.hidden = false; slot.replaceChildren(body); };
+    editBtn.addEventListener('click', () => {
+      editBtn.hidden = true;
+      withEditToken(slot, () => slot.replaceChildren(genreEditor(d, refresh, close)), close);
+    });
+  }
+  return panel('TrackData', null, slot, null, editBtn);
 }
 
 function artPanel(d) {
@@ -529,8 +553,8 @@ async function editApi(method, path, body) {
   return res.json();
 }
 
-function editButton() {
-  return el('button', { type: 'button', class: 'edit-btn', text: '✎ 編集' });
+function editButton(label) {
+  return el('button', { type: 'button', class: 'edit-btn', text: label || '✎ 編集' });
 }
 
 function showEditError(msg, e) {
@@ -574,8 +598,21 @@ function withEditToken(slot, open, cancel) {
 
 /** 説明・Full Credits の編集。貼ったものをそのまま保存する（field は 'description' か 'credits_text'） */
 function noteEditor(d, refresh, close, field, placeholder) {
-  const area = el('textarea', { rows: '10', placeholder });
-  area.value = (d.note && d.note[field]) || '';
+  return textEditor({
+    value: d.note && d.note[field],
+    placeholder,
+    close,
+    onSave: async (text) => {
+      await editApi('PUT', '/api/edit/note', { artist: d.artist, track: d.track, [field]: text });
+      await refresh();
+    },
+  });
+}
+
+/** 文章の編集欄（保存 / やめる）。onSave(text) が失敗したら欄に残してエラーを出す */
+function textEditor({ value, placeholder, rows, hint, onSave, close }) {
+  const area = el('textarea', { rows: rows || '10', placeholder });
+  area.value = value || '';
   const msg = el('div', { class: 'edit-msg' });
   const save = el('button', { type: 'button', class: 'btn primary', text: '保存' });
   save.addEventListener('click', async () => {
@@ -583,8 +620,7 @@ function noteEditor(d, refresh, close, field, placeholder) {
     msg.classList.remove('error');
     msg.textContent = '保存中…';
     try {
-      await editApi('PUT', '/api/edit/note', { artist: d.artist, track: d.track, [field]: area.value });
-      await refresh();
+      await onSave(area.value);
     } catch (e) {
       showEditError(msg, e);
       save.disabled = false;
@@ -593,6 +629,98 @@ function noteEditor(d, refresh, close, field, placeholder) {
   requestAnimationFrame(() => area.focus());
   return el('div', { class: 'panel-body editor' },
     area,
+    hint ? el('div', { class: 'edit-hint', text: hint }) : null,
+    el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close })),
+    msg
+  );
+}
+
+/** ジャンルの編集で、何も打っていないときに出す候補の数 */
+const GENRE_CANDIDATES = 15;
+
+/**
+ * 曲のジャンルの編集。ジャンルはタグで並べて × で外し、入力欄で Enter かカンマを押すと足す。
+ * 今あるジャンルを候補に出し、大文字・小文字だけ違う名前は今ある書き方にそろえる（HIPHOP と HipHop を作らない）
+ */
+function genreEditor(d, refresh, close) {
+  let genres = [...((d.track_data && d.track_data.genres) || [])];
+  let known = []; // [{ genre, songs, has_note }]（曲の多い順）
+  const chips = el('div', { class: 'genre-chips' });
+  const input = el('input', {
+    type: 'text',
+    placeholder: 'ジャンルを足す（Enter）',
+    autocapitalize: 'off',
+    autocomplete: 'off',
+    enterkeyhint: 'enter',
+  });
+  const candidates = el('div', { class: 'genre-candidates' });
+  const msg = el('div', { class: 'edit-msg' });
+  const save = el('button', { type: 'button', class: 'btn primary', text: '保存' });
+
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  const tidy = (s) => s.trim().replace(/^#+/, '').trim();
+  const draw = () => {
+    chips.replaceChildren(...genres.map((g) => el('span', { class: 'genre-chip' },
+      `#${g}`,
+      el('button', {
+        type: 'button',
+        'aria-label': `${g} を外す`,
+        text: '×',
+        onclick: () => { genres = genres.filter((x) => x !== g); draw(); },
+      })
+    )));
+    if (!genres.length) chips.append(el('span', { class: 'faint', text: 'ジャンルなし' }));
+    // 候補: 何も打っていなければ曲の多いものから GENRE_CANDIDATES 個、打っていれば名前に含むもの全部
+    const q = tidy(input.value).toLowerCase();
+    const rest = known.filter((k) => !genres.some((g) => same(g, k.genre)) && (!q || k.genre.toLowerCase().includes(q)));
+    candidates.replaceChildren(...rest.slice(0, q ? rest.length : GENRE_CANDIDATES).map((k) => el('button', {
+      type: 'button',
+      class: 'genre-candidate',
+      text: `#${k.genre}`,
+      onclick: () => { add(k.genre); input.focus(); },
+    })));
+  };
+  // カンマ（全角・読点も）で区切って足す
+  const add = (raw) => {
+    for (const part of raw.split(/[,、，]/)) {
+      const name = tidy(part);
+      if (!name) continue;
+      const found = known.find((k) => same(k.genre, name));
+      const genre = found ? found.genre : name;
+      if (!genres.some((g) => same(g, genre))) genres.push(genre);
+    }
+    input.value = '';
+    draw();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 変換中の Enter は確定だけ
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      add(input.value);
+    }
+  });
+  // スマホのキーボードは keydown でカンマが分からないことがあるので、入力でも見る
+  input.addEventListener('input', () => { if (/[,、，]/.test(input.value)) add(input.value); else draw(); });
+  save.addEventListener('click', async () => {
+    if (tidy(input.value)) add(input.value);
+    save.disabled = true;
+    msg.classList.remove('error');
+    msg.textContent = '保存中…';
+    try {
+      await editApi('PUT', '/api/edit/track-genres', { artist: d.artist, track: d.track, genres });
+      await refresh();
+    } catch (e) {
+      showEditError(msg, e);
+      save.disabled = false;
+    }
+  });
+  api('/api/genres').then((rows) => { known = rows; draw(); }).catch(() => {});
+  draw();
+  requestAnimationFrame(() => input.focus());
+  return el('div', { class: 'panel-body editor' },
+    chips,
+    input,
+    candidates,
     el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close })),
     msg
   );
@@ -741,10 +869,116 @@ function renderSongDetail(d, labelText) {
   setContent(
     songHead(d, labelText),
     el('div', { class: `grid ${withPlays ? 'grid-4' : 'grid-3'}` },
-      artPanel(d), trackDataPanel(d), dropsPanel(d), withPlays ? playsPanel(d.monthly_plays) : null
+      artPanel(d), trackDataPanel(d, refresh), dropsPanel(d), withPlays ? playsPanel(d.monthly_plays) : null
     ),
     songNotes(d, refresh)
   );
+}
+
+/* ========== 画面: ジャンル ========== */
+
+/** ジャンルのページの曲の並べ替え。画面を出ても残す（既定は新しい順） */
+let genreSongSort = null;
+
+async function screenGenre(name) {
+  showLoading();
+  renderGenre(await api('/api/genre', { name }));
+}
+
+function renderGenre(d) {
+  // 書き込んだあとに取り直して描き直す
+  const refresh = async () => {
+    const fresh = await api('/api/genre', { name: d.genre });
+    const y = window.scrollY;
+    renderGenre(fresh);
+    window.scrollTo(0, y);
+  };
+  const songs = [...d.songs].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const songsView = songs.length
+    ? filterableTable({
+      title: 'Songs',
+      cols: [
+        { label: 'Date', cls: 'nowrap' },
+        { label: 'Artist' },
+        { label: 'Track' },
+        { label: 'Album', cls: 'col-lo' },
+        { label: 'Genre', cls: 'col-mid' },
+        { label: 'BPM', cls: 'num nowrap col-mid' },
+        { label: 'Plays', cls: 'num nowrap' },
+      ],
+      rows: songs,
+      cellsOf: (t) => [
+        t.date || '',
+        { text: t.artist, href: songLink(t.artist, t.track) },
+        { text: t.track, cls: t.is_soty ? 'gold' : '', href: songLink(t.artist, t.track) },
+        { text: t.album || '', cls: t.is_aoty ? 'gold' : '' },
+        { nodes: genreLinks(t.genres), cls: 'genre' },
+        t.bpm || '',
+        fmtPlays(t.plays),
+      ],
+      textOf: (t) => [t.date, t.artist, t.track, t.album, fmtGenres(t.genres), t.bpm].join(' '),
+      sort: {
+        keys: [
+          (t) => sortText(t.date),
+          (t) => sortText(t.artist),
+          (t) => sortText(t.track),
+          (t) => sortText(t.album),
+          (t) => sortText(fmtGenres(t.genres)),
+          (t) => (/^\d+$/.test(t.bpm || '') ? sortNum(+t.bpm) : sortText(t.bpm)),
+          (t) => sortNum(t.plays || 0),
+        ],
+        state: genreSongSort,
+        onChange: (state) => { genreSongSort = state; },
+      },
+    })
+    : panel('Songs', 0, el('div', { class: 'empty', text: 'このジャンルの曲はありません' }));
+  setContent(
+    viewTabs('genres'),
+    el('div', { class: 'song-head' },
+      el('span', { class: 'label', text: 'Genre' }),
+      el('span', { class: 'genre-title', text: `#${d.genre}` })
+    ),
+    genreNotePanel(d, refresh),
+    songsView
+  );
+}
+
+/** ジャンルの説明（Markdown。サーバーで HTML にしたものを出す） */
+function genreNotePanel(d, refresh) {
+  const note = d.note;
+  const canEdit = d.editable && (d.songs.length > 0 || !!note);
+  if (!note && !canEdit) return null;
+  const view = note ? markdownBody(note.html) : el('div', { class: 'empty', text: '説明はまだありません' });
+  const slot = el('div', null, view);
+  const editBtn = canEdit ? editButton() : null;
+  if (editBtn) {
+    const close = () => { editBtn.hidden = false; slot.replaceChildren(view); };
+    editBtn.addEventListener('click', () => {
+      editBtn.hidden = true;
+      withEditToken(slot, () => slot.replaceChildren(textEditor({
+        value: note && note.description,
+        rows: '14',
+        placeholder: `#${d.genre} の説明（Markdown。空にして保存すると消える）`,
+        hint: 'Markdown で書ける: # 見出し / **太字** / - 箇条書き / [リンク](https://…) / | 表 |。改行はそのまま改行になる',
+        close,
+        onSave: async (text) => {
+          await editApi('PUT', '/api/edit/genre-note', { genre: d.genre, description: text });
+          await refresh();
+        },
+      })), close);
+    });
+  }
+  return panel('Description', null, slot, 'note-panel', editBtn);
+}
+
+/** サーバーが Markdown から作った HTML（生の HTML や javascript: のリンクは落としてある）。外へのリンクは新しいタブで */
+function markdownBody(html) {
+  const body = el('div', { class: 'panel-body markdown', html });
+  for (const a of body.querySelectorAll('a[href^="http"]')) {
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+  }
+  return body;
 }
 
 /* ========== 画面: Home ========== */
@@ -1042,6 +1276,7 @@ const VIEW_TABS = [
   ['log', 'Log'],
   ['credits', 'CreditData'],
   ['tracks', 'TrackData'],
+  ['genres', 'Genre'],
   ['artists', 'ArtistData'],
   ['writers', 'WriterData'],
 ];
@@ -1056,6 +1291,8 @@ function viewTabs(active) {
 
 /** View > TrackData の並べ替え（{col, desc}）。画面を出ても残す */
 let trackSort = null;
+/** View > Genre の並べ替え */
+let genreSort = null;
 
 async function screenView(kind, filter) {
   showLoading();
@@ -1134,7 +1371,7 @@ async function screenView(kind, filter) {
           t.date || '',
           { text: t.album || '', cls: t.is_aoty ? 'gold' : '' },
           { text: t.track, cls: t.is_soty ? 'gold' : '', href: songLink(t.artist, t.track) },
-          { text: fmtGenres(t.genres), cls: 'genre' },
+          { nodes: genreLinks(t.genres), cls: 'genre' },
           fmtDuration(t.duration),
           t.bpm || '',
           fmtRelease(t),
@@ -1159,6 +1396,30 @@ async function screenView(kind, filter) {
           ],
           state: trackSort,
           onChange: (state) => { trackSort = state; },
+        },
+      })
+    );
+    return;
+  }
+
+  if (kind === 'genres') {
+    const rows = await api('/api/genres');
+    setContent(
+      viewTabs('genres'),
+      filterableTable({
+        title: 'Genre',
+        cols: [{ label: 'Genre' }, { label: 'Songs', cls: 'num nowrap' }, { label: 'Note', cls: 'nowrap' }],
+        rows,
+        cellsOf: (g) => [
+          { nodes: genreLinks([g.genre]), cls: 'genre' },
+          String(g.songs),
+          g.has_note ? '✓' : '',
+        ],
+        textOf: (g) => g.genre,
+        sort: {
+          keys: [(g) => sortText(g.genre), (g) => sortNum(g.songs), (g) => (g.has_note ? sortNum(0) : null)],
+          state: genreSort,
+          onChange: (state) => { genreSort = state; },
         },
       })
     );
@@ -1314,6 +1575,9 @@ async function route() {
       showLoading();
       const d = await api('/api/search/track', { artist: parts[1] || '', track: parts[2] || '' });
       renderSongDetail(d, null);
+    } else if (parts[0] === 'genre') {
+      markTab('view');
+      await screenGenre(parts[1] || '');
     } else if (parts[0] === 'view') {
       markTab('view');
       await screenView(parts[1] || 'log', parts[2]);

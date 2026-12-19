@@ -1,7 +1,7 @@
 # kpop-web — ブラウザ版
 
 `kpop.db` をスマホのブラウザから閲覧・検索できるようにしたもの。Tailscale 経由で tailnet 内にだけ公開する。
-ブラウザから書き込めるのは曲の説明と Full Credits だけ（サーバーに `[web] edit_token` があるとき。[曲の説明・Full Credits の編集](#曲の説明full-credits-の編集)）。
+ブラウザから書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの説明だけ（サーバーに `[web] edit_token` があるとき。[曲の説明・Full Credits の編集](#曲の説明full-credits-の編集)・[ジャンル](#ジャンル)）。
 
 ふだんは dynabook で DB の正を持つサーバーとして動いている（`config.toml` に `[web] token` があるとき）。
 そのときは kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（`/api/sync/*`）も受け付ける。
@@ -62,6 +62,8 @@ KPOP_WEB_ADDR=100.119.188.59:8787 cargo run --release --bin kpop-web
 | `#/view/log` | 入力順（新しい順） |
 | `#/view/credits` | CreditData（Artist順・日付順） |
 | `#/view/tracks` `#/view/tracks/soty` `#/view/tracks/aoty` | TrackData（Plays 列付き。見出しを押すと並べ替え） |
+| `#/view/genres` | ジャンルの一覧（曲の数、説明があるか） |
+| `#/genre/<genre>` | ジャンルのページ（説明（Markdown）+ そのジャンルの曲。新しい順） |
 | `#/view/artists` / `#/view/writers` | ArtistData / WriterData |
 | `#/ranking/writer/<songs\|plays>/<role>` | Ranking > Writer（role は `all` / `lyricist` / `composer` / `arranger` / `writer`）。`#/ranking` は前回の並べ方で開く |
 
@@ -100,7 +102,25 @@ TUI に合わせているところ:
 
 書き込みは JSON だけを受け付け、edit_token を `Authorization: Bearer` で要る。
 別のサイトのページからは、ブラウザが送る前の確認（CORS の preflight）で止まるので、tailnet 内のブラウザを踏み台にされても書き込めない。
-edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・Full Credits に限っている。
+edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・Full Credits・ジャンルとジャンルの説明に限っている。
+
+## ジャンル
+
+ジャンルは今までどおり `track_data.genres`（`Pop,HIPHOP` のようなカンマ区切り）に置き、TUI と同じものを読み書きする。
+`#Pop` のようなジャンルのタグ（曲の画面の TrackData、View > TrackData・View > Genre）を押すと、そのジャンルのページに飛ぶ。
+
+- **ジャンルのページ**（`#/genre/<genre>`）: 上に説明、下にそのジャンルの曲（新しい順。見出しを押すと並べ替え）。
+  ジャンル名は書いたままで比べる（`Pop` と `pop` は別）。同じ曲がアルバム違いで何行かあっても1回だけ出す。
+- **ジャンルの説明**: 説明の「✎ 編集」で Markdown を書く（見出し・太字・箇条書き・リンク・表・打ち消し線）。改行1つでも改行する。
+  サーバーで HTML にして出す（`src/markdown.rs`）。生の HTML は書いた文字のまま出し、リンク・画像の先は http / https / mailto と
+  スキームの無いもの（`#/genre/Pop` など）だけ通す。外へのリンクは新しいタブで開く。空にして保存すると消える。
+  説明は `genre_note` に入る（曲か説明のあるジャンルだけ書ける）。
+- **曲のジャンルの編集**: 曲の画面の TrackData の「✎ ジャンル」。ジャンルをタグで並べて × で外し、入力欄で Enter かカンマ（`、` も）を押すと足す。
+  今あるジャンルを候補に出し（何も打っていなければ曲の多いものから15個）、大文字・小文字だけ違う名前は今ある書き方にそろえる
+  （`hiphop` → `HIPHOP`）。頭の `#` は落とす。書き換えるのは `genres` 列だけで、BPM・Release などには触らない。
+  TrackData の行が無い曲には、ジャンルだけの行を作る。
+- TUI の TrackData のフォームは、保存するとジャンルも含めて行ごと書き込む（ジャンルの欄は写しから読んだ値）。
+  ブラウザでジャンルを変えてから TUI が写しを取り直す（60秒ごと）前に、TUI で同じ曲の TrackData を保存すると、ジャンルは前の値に戻る。
 
 ## 説明の日本語訳
 
@@ -139,6 +159,8 @@ claude = "/home/<user>/.local/bin/claude"
 | `GET /api/writer/instagram?name=` | 作家の Instagram のユーザー名 `handle`（Genius の `instagram_name`。無ければ null。結果をキャッシュ） |
 | `GET /api/art?url=<spotify url>` | Spotify oEmbed のジャケットURL（結果をキャッシュ） |
 | `GET /api/note?artist=&track=` | 曲の説明 `note` と日本語訳の様子 `translation`（訳が入るまで画面が見に来る） |
+| `GET /api/genres` | ジャンルの一覧（`{genre, songs, has_note}`。曲の多い順） |
+| `GET /api/genre?name=` | ジャンルのページ（説明 `note`（`description` と、それを HTML にした `html`）と曲 `songs`（各曲に `plays`）、`editable`） |
 
 ブラウザからの書き込み用（`[web] edit_token` があるときだけ。無ければ 404。`Authorization: Bearer <edit_token>` と JSON の body が要る）:
 
@@ -146,6 +168,8 @@ claude = "/home/<user>/.local/bin/claude"
 | --- | --- |
 | `GET /api/edit/check` | edit_token が合っているか（ブラウザで覚える前に確かめる） |
 | `PUT /api/edit/note` | 曲の説明か Full Credits を書き換える（`{artist, track, description?, credits_text?}`。送った欄だけ。空なら消す）。返すのは書き換えたあとの `note` |
+| `PUT /api/edit/track-genres` | 曲のジャンルを書き換える（`{artist, track, genres: [...]}`。空なら消す。カンマ入り・41文字以上・21個以上は 400）。返すのは `{genres}` |
+| `PUT /api/edit/genre-note` | ジャンルの説明を書き換える（`{genre, description}`。Markdown。空なら消す。曲も説明も無いジャンルは 404）。返すのは書き換えたあとの説明（`html` 付き） |
 
 曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`description_ja`・`credits_text`）、
 `editable`（edit_token があるか）、`translation`（`"pending"` 訳している / `"failed"` 訳せなかった / 訳がある・訳さないときは null）も入る。
@@ -162,5 +186,5 @@ TUI との同期用（`[web] token` があるときだけ。`Authorization: Bear
 ## 未実装
 
 書き込み系（Input / AutoAdd / Genius スクレイピング / Quiz）はTUI版のみ。
-ブラウザ版で書き込めるのは曲の説明と Full Credits だけ（Credits・TrackData の SOTY / AOTY の切り替えなども TUI のみ）。
+ブラウザ版で書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの説明だけ（Credits・TrackData の BPM や SOTY / AOTY の切り替えなども TUI のみ）。
 曲の再生（`c` / `x`）もできないので、Spotify で開くリンクを使う。

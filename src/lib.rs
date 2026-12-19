@@ -3,6 +3,7 @@
 
 pub mod backfill;
 pub mod db;
+pub mod markdown;
 pub mod models;
 pub mod plays;
 pub mod ranking;

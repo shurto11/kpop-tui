@@ -66,7 +66,7 @@ token = "..."        # サーバーの [web] token と同じもの
 
 [web]                # サーバー側（kpop-web）: あれば DB の正として TUI からの書き込みを受け付ける
 token = "..."        # `openssl rand -hex 32` などで作る
-edit_token = "..."   # あればブラウザ版から曲の説明・Full Credits を書き込める（token とは別のもの）
+edit_token = "..."   # あればブラウザ版から曲の説明・Full Credits・ジャンルを書き込める（token とは別のもの）
 
 [translate]          # サーバー側（kpop-web）: あればブラウザ版で貼った曲の説明を日本語に訳す
 claude = "/home/<user>/.local/bin/claude"  # Claude Code（ログイン済みのもの）。systemd から動かすので絶対パスで
@@ -262,13 +262,14 @@ Spotify は 2026年7月から連携の有効期限を6か月にしたので、Li
 | `aka_dismissed` | WriterAka で一覧から外したペア |
 | `writer_genius` | クレジット名 → Genius artist ID |
 | `track_note` | 曲の説明とその日本語訳、ブラウザ版の Full Credits に貼った詳しいクレジット（artist, track, description, description_ja, credits_text） |
+| `genre_note` | ブラウザ版のジャンルのページで書くジャンルの説明（genre, description。Markdown。genre は `track_data.genres` に書いたままの名前） |
 
 スキーマは起動時に自動で作成・マイグレーションされる。
 
 再生ログは別ファイルの `plays.db`（`play_log` テーブル）に置く。全期間の履歴は大きく、
 SQL ダンプに毎回載ってしまうため。データダウンロードと ListenBrainz から作り直せるので、バックアップはしない。
 
-`sync_rev` は変更の通し番号で、上の8テーブルに書き込むたびにトリガーで進む。TUI はこれが変わったら写しを取り直す。
+`sync_rev` は変更の通し番号で、上の9テーブルに書き込むたびにトリガーで進む。TUI はこれが変わったら写しを取り直す。
 
 ## CLI
 
@@ -382,8 +383,9 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 
 サーバーの `kpop-web` がブラウザ版も配る。tailnet 内の端末（スマホなど）から
 `https://kpop.yoshu.닷넷/` を開くと、閲覧・検索できる。
-サーバーの config.toml に `[web] edit_token` があれば、曲の画面で説明と Full Credits（Melon などから貼った詳しいクレジット）も書き込める
-（ほかの書き込みは TUI だけ）。
+サーバーの config.toml に `[web] edit_token` があれば、曲の画面で説明と Full Credits（Melon などから貼った詳しいクレジット）、
+曲のジャンル、ジャンルの説明（Markdown）も書き込める（ほかの書き込みは TUI だけ）。
+ジャンルのタグからは、そのジャンルの説明と曲の一覧のページに飛べる（View > Genre に一覧）。
 `[translate] claude` もあれば、貼った説明をサーバーの Claude Code が日本語に訳し、原文と切り替えて読める。
 `https://dynabook.tail03bd8e.ts.net:8788/` でも同じものが開ける。
 再生回数（TrackData の Plays 列・曲検索の Plays 枠・WriterSearch の `plays` 行）と Ranking > Writer も TUI と同じように見られる。
@@ -416,6 +418,7 @@ src/
 ├── bin/web.rs     bin: kpop-web（axum サーバー + JSON API + TUI との同期）
 ├── lib.rs         TUI 版とブラウザ版で共有するライブラリ
 ├── translate.rs   曲の説明の日本語訳（Claude Code の claude -p を動かす）
+├── markdown.rs    ブラウザ版のジャンルの説明（Markdown）を HTML にする（生の HTML・危ないリンクは落とす）
 ├── db/            SQLite の操作・マイグレーション・CSV 入出力
 ├── models/        データ構造と config
 ├── scraper/       Genius / songbpm / ジャケットの取得
