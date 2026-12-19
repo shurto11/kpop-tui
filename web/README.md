@@ -54,7 +54,7 @@ KPOP_WEB_ADDR=100.119.188.59:8787 cargo run --release --bin kpop-web
 
 | ルート | 内容 |
 | --- | --- |
-| `#/` | Today's Drops（TUIのMainMenuと同じ選曲ロジック）+ TrackData + Around-The-Day Drops + Credits |
+| `#/` | Today's Drops（TUIのMainMenuと同じ選曲ロジック）+ TrackData + Around-The-Day Drops + Credits + Description + Full Credits |
 | `#/search/writer` | Writer検索（前方一致サジェスト） |
 | `#/search/track` | 曲検索（Artist → Track のサジェスト） |
 | `#/writer/<name>` | Writer検索結果（WriterData（Instagram 付き）/ Statistics+Rank（`plays` 行付き）/ 年別グラフ / 曲リスト（Plays 列付き）） |
@@ -88,12 +88,14 @@ TUI に合わせているところ:
 
 ## 曲の説明・クレジットの編集
 
-サーバーの config.toml に `[web] edit_token` があると、曲の画面（Home・曲検索）の Description と Credits に「✎ 編集」が出る。
+サーバーの config.toml に `[web] edit_token` があると、曲の画面（Home・曲検索）の Description と Full Credits に「✎ 編集」が出る。
+曲の画面の下半分は、広い画面では左に Credits（登録済みのクレジット）、右に Description（上）と Full Credits（下。貼ったクレジットの原文）。
+狭い画面では Description → Credits → Full Credits の順に縦に並ぶ。
 初めて押したときに edit_token を聞かれ、そのブラウザの localStorage に覚える（違えば忘れて聞き直す）。
 
 - **Description:** 貼った文章をそのまま保存し、改行もそのまま出す。空にして保存すると消える。
   サーバーの config.toml に `[translate] claude` があれば、保存したあとサーバーが日本語に訳す（下の「説明の日本語訳」）。
-- **Credits:** Melon のアルバム紹介などからその曲のクレジットを貼ると、サーバーが読み取って（`src/credit_text.rs`）
+- **Full Credits（クレジットの編集）:** Melon のアルバム紹介などからその曲のクレジットを貼ると、サーバーが読み取って（`src/credit_text.rs`）
   1件ずつ「Role・貼った名前・登録する名前」を出す。確かめて「N件で置き換える」を押すと、その曲の credit_data を置き換える。
   - 読み取る見出し: `Lyrics` / `Korean Lyrics by` / `Rap Making` / `작사` → lyricist、`Composed by` / `Composition` / `Music by` / `작곡` → composer、
     `Arranged by` / `Arrangement` / `Instrumental and Programming` / `편곡` → arranger、`Written by` / `Words & Music by` → writer。

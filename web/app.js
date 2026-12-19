@@ -338,7 +338,7 @@ function dropsPanel(d) {
   return panel('Around-The-Day Drops', null, box);
 }
 
-function creditsPanel(d, refresh) {
+function creditsPanel(d) {
   const known = new Set(d.known_writers);
   const table = d.credits.length
     ? dataTable(
@@ -351,18 +351,35 @@ function creditsPanel(d, refresh) {
       ]
     )
     : el('div', { class: 'empty', text: 'クレジットが登録されていません' });
+  return panel('Credits', d.credits.length, table, 'credits-panel');
+}
 
-  // 編集中も今のクレジットは下に出したままにする
-  const editorSlot = el('div');
+/**
+ * 貼ったクレジットの原文（Melon などの、Producer や Mixed by まで載った詳しいもの）。
+ * クレジットの編集はここから（貼る → 読み取り → Credits を置き換える）
+ */
+function fullCreditsPanel(d, refresh) {
+  const text = d.note && d.note.credits_text;
+  if (!text && !d.editable) return null;
+  const view = text
+    ? el('div', { class: 'panel-body note-text', text })
+    : el('div', { class: 'empty', text: '貼ったクレジットはまだありません' });
+  const slot = el('div', null, view);
   const editBtn = d.editable ? editButton() : null;
   if (editBtn) {
-    const close = () => { editBtn.hidden = false; editorSlot.replaceChildren(); };
+    const close = () => { editBtn.hidden = false; slot.replaceChildren(view); };
     editBtn.addEventListener('click', () => {
       editBtn.hidden = true;
-      withEditToken(editorSlot, () => editorSlot.replaceChildren(creditsEditor(d, refresh, close)), close);
+      withEditToken(slot, () => slot.replaceChildren(creditsEditor(d, refresh, close)), close);
     });
   }
-  return panel('Credits', d.credits.length, el('div', null, editorSlot, table), '', editBtn);
+  return panel('Full Credits', null, slot, 'full-credits-panel', editBtn);
+}
+
+/** 曲の画面の下半分。広い画面では左に Credits、右に Description と Full Credits */
+function songNotes(d, refresh) {
+  const right = [descriptionPanel(d, refresh), fullCreditsPanel(d, refresh)].filter(Boolean);
+  return el('div', { class: `song-notes ${right.length ? '' : 'solo'}` }, creditsPanel(d), right);
 }
 
 function descriptionPanel(d, refresh) {
@@ -851,8 +868,7 @@ function renderSongDetail(d, labelText) {
     el('div', { class: `grid ${withPlays ? 'grid-4' : 'grid-3'}` },
       artPanel(d), trackDataPanel(d), dropsPanel(d), withPlays ? playsPanel(d.monthly_plays) : null
     ),
-    descriptionPanel(d, refresh),
-    creditsPanel(d, refresh)
+    songNotes(d, refresh)
   );
 }
 

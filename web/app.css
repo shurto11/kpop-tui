@@ -119,6 +119,28 @@ main {
   .grid-4 > .plays-panel { grid-column: auto; }
 }
 
+/* 曲の画面の下半分。広い画面では左に Credits、右に Description（上）と Full Credits（下）。
+   狭い画面では Description → Credits → Full Credits の順に縦に並べる。上下の間隔は .panel の margin-bottom */
+.song-notes {
+  display: grid;
+  column-gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "desc" "credits" "full";
+  align-items: start;
+}
+.song-notes > .credits-panel { grid-area: credits; }
+.song-notes > .note-panel { grid-area: desc; }
+.song-notes > .full-credits-panel { grid-area: full; }
+@media (min-width: 900px) {
+  .song-notes:not(.solo) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "credits desc" "credits full";
+    grid-template-rows: auto 1fr;
+  }
+}
+/* クレジットの編集（読み取り結果の並べ方）はパネルの幅で切り替える */
+.full-credits-panel { container-type: inline-size; }
+
 .muted { color: var(--fg-dim); }
 .faint { color: var(--fg-faint); }
 .gold  { color: var(--gold); }
@@ -509,7 +531,7 @@ td.known, td.known .link-row { font-weight: 700; }
 .pick-list li.off { opacity: 0.45; }
 .pick-list .written { overflow-wrap: anywhere; }
 .pick-list .name-pick { grid-column: 1 / -1; width: 100%; }
-@media (min-width: 760px) {
+@container (min-width: 640px) {
   .pick-list li { grid-template-columns: auto 6.5em minmax(10em, 1fr) minmax(14em, 1.3fr); }
   .pick-list .name-pick { grid-column: auto; }
 }
