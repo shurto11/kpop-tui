@@ -121,9 +121,11 @@ function panel(title, count, body, extraClass, action) {
   if (count !== null && count !== undefined) {
     head.append(' ', el('span', { class: 'count', text: `(${count})` }));
   }
-  if (action) {
+  // action は見出しの右に並べるもの（1つか配列。✎ 編集は右端に寄る）
+  const actions = [action].flat().filter(Boolean);
+  if (actions.length) {
     head.classList.add('with-action');
-    head.append(action);
+    head.append(...actions);
   }
   return el('section', { class: `panel ${extraClass || ''}` }, head, body);
 }
@@ -389,19 +391,22 @@ function descriptionPanel(d, refresh) {
   if (!text && !d.editable) return null;
   const view = el('div');
   const slot = el('div', null, view);
+  // 原文 / 日本語 の切り替えは見出しの「Description」のすぐ右（訳が入ってから出す）
+  const toggleSlot = el('span', { class: 'lang-toggle-slot' });
   // 曲を描き直したり別の画面に移ったりしたら slot は外れる（訳を待つのもやめる）
-  showDescription(view, d, () => slot.isConnected);
+  showDescription(view, toggleSlot, d, () => slot.isConnected);
   const editBtn = d.editable ? editButton() : null;
   if (editBtn) {
-    const close = () => { editBtn.hidden = false; slot.replaceChildren(view); };
+    const close = () => { editBtn.hidden = false; toggleSlot.hidden = false; slot.replaceChildren(view); };
     editBtn.addEventListener('click', () => {
       editBtn.hidden = true;
+      toggleSlot.hidden = true;
       withEditToken(slot, () => slot.replaceChildren(
         noteEditor(d, refresh, close, 'description', '曲の説明を貼る（空にして保存すると消える）')
       ), close);
     });
   }
-  return panel('Description', null, slot, 'note-panel', editBtn);
+  return panel('Description', null, slot, 'note-panel', [toggleSlot, editBtn]);
 }
 
 /* 説明の表示言語（'orig' 原文 / 'ja' 日本語訳）。端末ごとに覚える。既定は日本語 */
@@ -420,16 +425,17 @@ const TRANSLATION_POLL_MS = 3000;
 const TRANSLATION_WAIT_MS = 5 * 60 * 1000;
 
 /**
- * 説明を view に描く。日本語訳があれば 原文 / 日本語 を切り替えられる。
+ * 説明を view に描く。日本語訳があれば toggleSlot（見出しの右）に 原文 / 日本語 の切り替えを出す。
  * 訳を待っている間（サーバーが Claude Code で訳している）は見に行き、入ったら描き直す
  */
-function showDescription(view, d, alive) {
+function showDescription(view, toggleSlot, d, alive) {
   const note = d.note || {};
+  toggleSlot.replaceChildren();
   if (!note.description) {
     view.replaceChildren(el('div', { class: 'empty', text: '説明はまだありません' }));
     return;
   }
-  const body = el('div', { class: 'note-text' });
+  const body = el('div', { class: 'panel-body note-text' });
   if (note.description_ja) {
     const buttons = {
       orig: el('button', { type: 'button', text: '原文' }),
@@ -443,10 +449,10 @@ function showDescription(view, d, alive) {
       b.addEventListener('click', () => { setDescLang(lang); show(lang); });
     }
     show(descLang());
-    view.replaceChildren(el('div', { class: 'panel-body' },
-      el('div', { class: 'lang-toggle', role: 'group', 'aria-label': '説明の言語' }, buttons.orig, buttons.ja),
-      body
-    ));
+    toggleSlot.replaceChildren(
+      el('span', { class: 'lang-toggle', role: 'group', 'aria-label': '説明の言語' }, buttons.orig, buttons.ja)
+    );
+    view.replaceChildren(body);
     return;
   }
   body.textContent = note.description;
@@ -455,11 +461,12 @@ function showDescription(view, d, alive) {
     failed: '日本語訳に失敗しました。しばらくしてから自動でやり直します',
   }[d.translation];
   const status = statusText ? el('div', { class: `translate-status ${d.translation}`, text: statusText }) : null;
-  view.replaceChildren(el('div', { class: 'panel-body' }, status, body));
-  if (d.translation === 'pending') waitForTranslation(view, d, alive, status, Date.now());
+  body.prepend(...(status ? [status] : []));
+  view.replaceChildren(body);
+  if (d.translation === 'pending') waitForTranslation(view, toggleSlot, d, alive, status, Date.now());
 }
 
-function waitForTranslation(view, d, alive, status, started) {
+function waitForTranslation(view, toggleSlot, d, alive, status, started) {
   setTimeout(async () => {
     if (!alive()) return;
     let fresh = null;
@@ -468,14 +475,14 @@ function waitForTranslation(view, d, alive, status, started) {
     if (fresh && fresh.translation !== 'pending') {
       d.note = fresh.note;
       d.translation = fresh.translation;
-      showDescription(view, d, alive);
+      showDescription(view, toggleSlot, d, alive);
       return;
     }
     if (Date.now() - started > TRANSLATION_WAIT_MS) {
       status.textContent = '日本語訳に時間がかかっています。あとで開き直してください';
       return;
     }
-    waitForTranslation(view, d, alive, status, started);
+    waitForTranslation(view, toggleSlot, d, alive, status, started);
   }, TRANSLATION_POLL_MS);
 }
 
