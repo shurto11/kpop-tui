@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use kpop_tui::db::Database;
 use kpop_tui::markdown;
-use kpop_tui::models::{ArtistData, Config, CreditData, GenreNote, TrackData, TrackNote, WriterData};
+use kpop_tui::models::{check_genre_name, ArtistData, Config, CreditData, GenreNote, TrackData, TrackNote, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::scraper::GeniusApi;
@@ -1205,8 +1205,6 @@ fn sync_plays(st: &AppState) -> Result<std::sync::MutexGuard<'_, PlayDb>> {
 const MAX_NOTE_CHARS: usize = 20_000;
 /// 1曲のジャンルの数の上限
 const MAX_GENRES: usize = 20;
-/// ジャンル名の長さの上限（文字数）
-const MAX_GENRE_CHARS: usize = 40;
 
 /// /api/edit/* の入り口。ブラウザから書けない設定なら 404、token が合わなければ 401
 fn authorize_edit(st: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
@@ -1301,19 +1299,14 @@ struct EditTrackGenresRequest {
     genres: Vec<String>,
 }
 
-/// ジャンル名を整える（前後の空白と頭の # を落とす）。
-/// track_data.genres はカンマ区切りなので、カンマを含む名前は断る
+/// ジャンル名を整える（前後の空白と頭の # を落とす）。空なら None。
+/// 入力規則（空白・カンマを含まないなど。models::check_genre_name）に合わなければ断る
 fn clean_genre(name: &str) -> std::result::Result<Option<String>, &'static str> {
     let name = name.trim().trim_start_matches('#').trim();
     if name.is_empty() {
         return Ok(None);
     }
-    if name.contains(',') || name.chars().any(char::is_control) {
-        return Err("genre must not contain commas or control characters");
-    }
-    if name.chars().count() > MAX_GENRE_CHARS {
-        return Err("genre is too long");
-    }
+    check_genre_name(name)?;
     Ok(Some(name.to_string()))
 }
 

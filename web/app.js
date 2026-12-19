@@ -639,6 +639,16 @@ function textEditor({ value, placeholder, rows, hint, onSave, close }) {
 const GENRE_CANDIDATES = 15;
 
 /**
+ * ジャンル名の入力規則（サーバー・TUI の models::check_genre_name と同じ）。合わなければ理由。
+ * 空白は使えない（Baltimore Club ではなく BaltimoreClub とつなげる）
+ */
+function genreNameError(name) {
+  if (/\s/.test(name)) return `ジャンル名に空白は使えません（「${name}」→「${name.replace(/\s+/g, '')}」のようにつなげる）`;
+  if ([...name].length > 40) return `ジャンル名が長すぎます（40文字まで）: ${name}`;
+  return null;
+}
+
+/**
  * 曲のジャンルの編集。ジャンルはタグで並べて × で外し、入力欄で Enter かカンマを押すと足す。
  * 今あるジャンルを候補に出し、大文字・小文字だけ違う名前は今ある書き方にそろえる（HIPHOP と HipHop を作らない）
  */
@@ -680,8 +690,16 @@ function genreEditor(d, refresh, close) {
       onclick: () => { add(k.genre); input.focus(); },
     })));
   };
-  // カンマ（全角・読点も）で区切って足す
+  // 入力規則に合わない名前があれば理由を出す（足さずに入力欄に残す）
+  const ruleError = (raw) => {
+    const bad = raw.split(/[,、，]/).map(tidy).filter(Boolean).map(genreNameError).find(Boolean);
+    msg.classList.toggle('error', !!bad);
+    msg.textContent = bad || '';
+    return bad;
+  };
+  // カンマ（全角・読点も）で区切って足す。規則に合わない名前があれば何も足さない
   const add = (raw) => {
+    if (ruleError(raw)) return false;
     for (const part of raw.split(/[,、，]/)) {
       const name = tidy(part);
       if (!name) continue;
@@ -691,6 +709,7 @@ function genreEditor(d, refresh, close) {
     }
     input.value = '';
     draw();
+    return true;
   };
   input.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return; // 変換中の Enter は確定だけ
@@ -700,9 +719,12 @@ function genreEditor(d, refresh, close) {
     }
   });
   // スマホのキーボードは keydown でカンマが分からないことがあるので、入力でも見る
-  input.addEventListener('input', () => { if (/[,、，]/.test(input.value)) add(input.value); else draw(); });
+  input.addEventListener('input', () => {
+    if (/[,、，]/.test(input.value)) add(input.value);
+    else { ruleError(input.value); draw(); }
+  });
   save.addEventListener('click', async () => {
-    if (tidy(input.value)) add(input.value);
+    if (tidy(input.value) && !add(input.value)) return;
     save.disabled = true;
     msg.classList.remove('error');
     msg.textContent = '保存中…';

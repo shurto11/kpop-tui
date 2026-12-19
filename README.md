@@ -264,6 +264,9 @@ Spotify は 2026年7月から連携の有効期限を6か月にしたので、Li
 | `track_note` | 曲の説明とその日本語訳、ブラウザ版の Full Credits に貼った詳しいクレジット（artist, track, description, description_ja, credits_text） |
 | `genre_note` | ブラウザ版のジャンルのページで書くジャンルの説明（genre, description。Markdown。genre は `track_data.genres` に書いたままの名前） |
 
+ジャンル名（`track_data.genres` のカンマ区切りの1つ1つ）に空白は使えない（`Baltimore Club` ではなく `BaltimoreClub`）。
+カンマ・制御文字と、41文字以上の名前も使えない。TUI の TrackData のフォームでもブラウザ版でも、合わなければ保存しない（`models::check_genre_name`）。
+
 スキーマは起動時に自動で作成・マイグレーションされる。
 
 再生ログは別ファイルの `plays.db`（`play_log` テーブル）に置く。全期間の履歴は大きく、

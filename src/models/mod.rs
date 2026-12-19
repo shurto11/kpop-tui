@@ -103,6 +103,24 @@ pub fn parse_genres(s: &str) -> Vec<String> {
     s.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect()
 }
 
+/// ジャンル名の長さの上限（文字数）
+pub const MAX_GENRE_CHARS: usize = 40;
+
+/// ジャンル名の入力規則（TUI の TrackData のフォームとブラウザ版で同じ）。合わなければその理由。
+/// 空白は使えない（`Baltimore Club` ではなく `BaltimoreClub` とつなげる）。カンマは区切りなので使えない
+pub fn check_genre_name(name: &str) -> Result<(), &'static str> {
+    if name.chars().any(char::is_whitespace) {
+        return Err("genre must not contain spaces (write BaltimoreClub, not Baltimore Club)");
+    }
+    if name.contains(',') || name.chars().any(char::is_control) {
+        return Err("genre must not contain commas or control characters");
+    }
+    if name.chars().count() > MAX_GENRE_CHARS {
+        return Err("genre is too long");
+    }
+    Ok(())
+}
+
 /// Vec → DB保存用文字列
 pub fn genres_to_string(genres: &[String]) -> String {
     genres.join(",")
@@ -343,5 +361,26 @@ impl Default for Config {
             web: None,
             translate: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn genre_names_without_spaces_pass() {
+        for name in ["Pop", "BaltimoreClub", "R&B", "DancePop", "ModalInterchangeChord"] {
+            assert_eq!(check_genre_name(name), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn spaces_and_commas_in_genre_names_are_refused() {
+        for name in ["Baltimore Club", "Jersey\u{3000}Club", "Pop\tRock", "A,B", "x\u{7}"] {
+            assert!(check_genre_name(name).is_err(), "{name:?}");
+        }
+        assert!(check_genre_name(&"x".repeat(MAX_GENRE_CHARS)).is_ok());
+        assert!(check_genre_name(&"x".repeat(MAX_GENRE_CHARS + 1)).is_err());
     }
 }

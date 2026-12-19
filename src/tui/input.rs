@@ -2,7 +2,7 @@ use std::sync::mpsc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::models::{ArtistData, BpmTrackInfo, Credit, CreditData, ScrapedSongInfo, TrackData, WriterData, parse_genres, genres_to_string};
+use crate::models::{ArtistData, BpmTrackInfo, Credit, CreditData, ScrapedSongInfo, TrackData, WriterData, check_genre_name, parse_genres, genres_to_string};
 use crate::scraper::{fetch_genius, make_url, search_songbpm};
 use crate::ranking::ROLES;
 use crate::tui::app::{App, AutoAddBpmStatus, AutoAddMsg, AutoAddPhase, AutoAddRow, AutoAddStatus, FormField, Mode, Screen, TrackFilter, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
@@ -1816,6 +1816,13 @@ fn handle_confirm(app: &mut App) {
                 } else {
                     Some(parse_genres(&genres_str))
                 };
+                // 入力規則に合わないジャンル（空白入りなど）があれば保存せず、フォームのまま直してもらう
+                if let Some((name, reason)) =
+                    genres.iter().flatten().find_map(|g| check_genre_name(g).err().map(|e| (g, e)))
+                {
+                    app.show_error(&format!("Genre \"{name}\": {reason}"));
+                    return;
+                }
 
                 let data = TrackData {
                     id: None,

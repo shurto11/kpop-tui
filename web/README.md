@@ -118,6 +118,8 @@ edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く�
 - **曲のジャンルの編集**: 曲の画面の TrackData の「✎ ジャンル」。ジャンルをタグで並べて × で外し、入力欄で Enter かカンマ（`、` も）を押すと足す。
   今あるジャンルを候補に出し（何も打っていなければ曲の多いものから15個）、大文字・小文字だけ違う名前は今ある書き方にそろえる
   （`hiphop` → `HIPHOP`）。頭の `#` は落とす。書き換えるのは `genres` 列だけで、BPM・Release などには触らない。
+  ジャンル名に空白は使えない（`Baltimore Club` ではなく `BaltimoreClub`）。空白を打つとその場で理由を出し、足しも保存もしない
+  （TUI の TrackData のフォームとサーバーも同じ規則で断る）。
   TrackData の行が無い曲には、ジャンルだけの行を作る。
 - TUI の TrackData のフォームは、保存するとジャンルも含めて行ごと書き込む（ジャンルの欄は写しから読んだ値）。
   ブラウザでジャンルを変えてから TUI が写しを取り直す（60秒ごと）前に、TUI で同じ曲の TrackData を保存すると、ジャンルは前の値に戻る。
@@ -168,7 +170,7 @@ claude = "/home/<user>/.local/bin/claude"
 | --- | --- |
 | `GET /api/edit/check` | edit_token が合っているか（ブラウザで覚える前に確かめる） |
 | `PUT /api/edit/note` | 曲の説明か Full Credits を書き換える（`{artist, track, description?, credits_text?}`。送った欄だけ。空なら消す）。返すのは書き換えたあとの `note` |
-| `PUT /api/edit/track-genres` | 曲のジャンルを書き換える（`{artist, track, genres: [...]}`。空なら消す。カンマ入り・41文字以上・21個以上は 400）。返すのは `{genres}` |
+| `PUT /api/edit/track-genres` | 曲のジャンルを書き換える（`{artist, track, genres: [...]}`。空なら消す。空白・カンマ入り・41文字以上・21個以上は 400）。返すのは `{genres}` |
 | `PUT /api/edit/genre-note` | ジャンルの説明を書き換える（`{genre, description}`。Markdown。空なら消す。曲も説明も無いジャンルは 404）。返すのは書き換えたあとの説明（`html` 付き） |
 
 曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`description_ja`・`credits_text`）、
