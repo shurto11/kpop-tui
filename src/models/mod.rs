@@ -36,7 +36,7 @@ impl CreditData {
     }
 }
 
-/// 曲の説明と、クレジットの原文（ブラウザ版で Melon などから貼ったもの）。曲ごとに1行
+/// 曲の説明と Full Credits（ブラウザ版で Melon などから貼ったもの）。曲ごとに1行
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackNote {
     pub artist: String,
@@ -44,7 +44,7 @@ pub struct TrackNote {
     pub description: Option<String>,
     /// description の日本語訳（kpop-web が Claude Code で訳す）。説明を書き換えると消え、訳し直される
     pub description_ja: Option<String>,
-    /// クレジット欄に貼った原文。これを読み取って credit_data を書き換える
+    /// Full Credits（ブラウザ版で貼った詳しいクレジット。Credits に登録しない Synth なども）。貼ったまま出すだけ
     pub credits_text: Option<String>,
     pub updated_at: Option<String>,
 }

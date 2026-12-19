@@ -2,7 +2,6 @@
 //! TUI版（bin: kpop-tui）とブラウザ版（bin: kpop-web）の双方から利用する。
 
 pub mod backfill;
-pub mod credit_text;
 pub mod db;
 pub mod models;
 pub mod plays;

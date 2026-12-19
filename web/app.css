@@ -138,8 +138,6 @@ main {
     grid-template-rows: auto 1fr;
   }
 }
-/* クレジットの編集（読み取り結果の並べ方）はパネルの幅で切り替える */
-.full-credits-panel { container-type: inline-size; }
 
 .muted { color: var(--fg-dim); }
 .faint { color: var(--fg-faint); }
@@ -510,45 +508,6 @@ td.known, td.known .link-row { font-weight: 700; }
 .edit-msg { font-size: 12px; color: var(--fg-faint); }
 .edit-msg:empty { display: none; }
 .edit-msg.error { color: var(--red); }
-
-.pick-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius);
-}
-.pick-list li {
-  display: grid;
-  grid-template-columns: auto auto 1fr;
-  gap: 6px 10px;
-  align-items: center;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border-soft);
-  font-size: 13px;
-}
-.pick-list li:first-child { border-top: none; }
-.pick-list li.off { opacity: 0.45; }
-.pick-list .written { overflow-wrap: anywhere; }
-.pick-list .name-pick { grid-column: 1 / -1; width: 100%; }
-@container (min-width: 640px) {
-  .pick-list li { grid-template-columns: auto 6.5em minmax(10em, 1fr) minmax(14em, 1.3fr); }
-  .pick-list .name-pick { grid-column: auto; }
-}
-.name-pick {
-  max-width: 100%;
-  padding: 4px 6px;
-  font: inherit;
-  font-size: 16px; /* iOSの自動ズーム防止 */
-  color: var(--fg);
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-}
-.removed ul, .unread ul { margin: 4px 0 0; padding-left: 18px; font-size: 13px; }
-.removed li { color: var(--fg-dim); text-decoration: line-through; }
-.unread summary { cursor: pointer; font-size: 12px; color: var(--fg-faint); }
-.unread li { color: var(--fg-faint); overflow-wrap: anywhere; }
 
 /* ========== ツールバー ========== */
 

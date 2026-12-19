@@ -9,7 +9,7 @@
 //! ListenBrainz の再生も取り込む。token が無ければ kpop.db を読み取り専用で開くだけ
 //! （plays.db があれば再生回数も読み取り専用で出す）。
 //!
-//! DB の正を持ち、`[web] edit_token` もあれば、ブラウザから曲の説明とクレジットを書き込める（/api/edit/*）。
+//! DB の正を持ち、`[web] edit_token` もあれば、ブラウザから曲の説明と Full Credits（貼ったままの詳しいクレジット）を書き込める（/api/edit/*）。
 //! 書き込みは JSON だけを受け付け、edit_token を Bearer で要る（別サイトからの書き込みを二重に防ぐ）。
 //!
 //! `[translate] claude` もあれば、書き込まれた曲の説明を Claude Code（claude -p）で日本語に訳して入れる。
@@ -33,7 +33,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use kpop_tui::credit_text;
 use kpop_tui::db::Database;
 use kpop_tui::models::{ArtistData, Config, CreditData, TrackData, TrackNote, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
@@ -391,8 +390,6 @@ async fn main() -> Result<()> {
         .route(sync::PATH_PLAYS, get(api_sync_plays))
         .route("/api/edit/check", get(api_edit_check))
         .route("/api/edit/note", put(api_edit_note))
-        .route("/api/edit/credits/preview", post(api_edit_credits_preview))
-        .route("/api/edit/credits", put(api_edit_credits))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
@@ -1131,12 +1128,8 @@ fn sync_plays(st: &AppState) -> Result<std::sync::MutexGuard<'_, PlayDb>> {
 // 送ってよいか確かめ（preflight）、kpop-web は CORS を許していないので本体は送られない。
 // そのうえで edit_token を Bearer で要る。
 
-/// 説明・クレジットの原文の長さの上限（文字数）
+/// 説明・Full Credits の長さの上限（文字数）
 const MAX_NOTE_CHARS: usize = 20_000;
-/// 1曲のクレジットの数の上限
-const MAX_CREDITS: usize = 200;
-/// 作家名の長さの上限（文字数）
-const MAX_NAME_CHARS: usize = 200;
 
 /// /api/edit/* の入り口。ブラウザから書けない設定なら 404、token が合わなければ 401
 fn authorize_edit(st: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
@@ -1176,12 +1169,16 @@ async fn api_edit_check(State(st): State<Shared>, headers: HeaderMap) -> Respons
 struct EditNoteRequest {
     artist: String,
     track: String,
-    /// 空なら説明を消す
+    /// 曲の説明。送ったときだけ書き換える（空なら消す）
     #[serde(default)]
-    description: String,
+    description: Option<String>,
+    /// Full Credits（Credits に登録しない Synth なども載った、貼ったままのクレジット）。
+    /// 送ったときだけ書き換える（空なら消す）
+    #[serde(default)]
+    credits_text: Option<String>,
 }
 
-/// 曲の説明を書き換える。返すのは書き換えたあとの TrackNote（消えたら null）
+/// 曲の説明か Full Credits を書き換える。返すのは書き換えたあとの TrackNote（消えたら null）
 async fn api_edit_note(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1190,202 +1187,31 @@ async fn api_edit_note(
     if let Err(denied) = authorize_edit(&st, &headers) {
         return denied;
     }
-    if req.description.chars().count() > MAX_NOTE_CHARS {
-        return error_response(StatusCode::BAD_REQUEST, "description is too long");
+    if req.description.is_none() && req.credits_text.is_none() {
+        return error_response(StatusCode::BAD_REQUEST, "nothing to change");
+    }
+    if [&req.description, &req.credits_text].into_iter().flatten().any(|t| t.chars().count() > MAX_NOTE_CHARS) {
+        return error_response(StatusCode::BAD_REQUEST, "text is too long");
     }
     let db = st.db.lock().unwrap();
     if let Err(denied) = require_song(&db, &req.artist, &req.track) {
         return denied;
     }
-    let result = db
-        .set_track_description(&req.artist, &req.track, non_empty(&req.description))
-        .and_then(|_| db.get_track_note(&req.artist, &req.track));
+    let result = (|| {
+        if let Some(description) = &req.description {
+            db.set_track_description(&req.artist, &req.track, non_empty(description))?;
+        }
+        if let Some(text) = &req.credits_text {
+            db.set_track_credits_text(&req.artist, &req.track, non_empty(text))?;
+        }
+        db.get_track_note(&req.artist, &req.track)
+    })();
     drop(db);
-    if let Some(translate) = &st.translate {
+    if let (Some(translate), Some(_)) = (&st.translate, &req.description) {
         let _ = translate.wake.send(());
     }
     match result {
         Ok(note) => Json(note).into_response(),
-        Err(e) => AppError(e).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct CreditsPreviewRequest {
-    artist: String,
-    track: String,
-    text: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RoleName {
-    role: String,
-    name: String,
-}
-
-#[derive(Serialize)]
-struct PreviewLine {
-    text: String,
-    /// クレジットとして読み取った行か
-    read: bool,
-}
-
-#[derive(Serialize)]
-struct PreviewCredit {
-    role: String,
-    /// 貼った文章での書き方
-    written: String,
-    /// DB にある名前の候補（前に当てた名前 → 当たりの強い順）。空なら新しい作家
-    candidates: Vec<NameCandidate>,
-}
-
-#[derive(Serialize)]
-struct NameCandidate {
-    name: String,
-    songs: i64,
-    /// 前にこの書き方に当てた名前
-    learned: bool,
-}
-
-#[derive(Serialize)]
-struct CreditsPreview {
-    lines: Vec<PreviewLine>,
-    credits: Vec<PreviewCredit>,
-    /// 今 DB にあるその曲のクレジット（置き換えると消えるものを見せる）
-    current: Vec<RoleName>,
-}
-
-/// 貼ったクレジットを読み取って、DB の名前の候補と一緒に返す（書き込まない）
-async fn api_edit_credits_preview(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-    Json(req): Json<CreditsPreviewRequest>,
-) -> Response {
-    if let Err(denied) = authorize_edit(&st, &headers) {
-        return denied;
-    }
-    if req.text.chars().count() > MAX_NOTE_CHARS {
-        return error_response(StatusCode::BAD_REQUEST, "text is too long");
-    }
-    let lines = credit_text::parse(&req.text);
-    let read = credit_text::credits(&lines);
-
-    let db = st.db.lock().unwrap();
-    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
-        return denied;
-    }
-    let result = (|| -> Result<CreditsPreview> {
-        let known = db.credit_name_counts()?;
-        let learned = db.credit_name_map()?;
-        let current = db
-            .search_song(&req.artist, &req.track)?
-            .into_iter()
-            .map(|c| RoleName { role: c.role.unwrap_or_default(), name: c.name.unwrap_or_default() })
-            .collect();
-        Ok(CreditsPreview {
-            lines: lines
-                .iter()
-                .map(|l| PreviewLine { text: l.text.clone(), read: !l.credits.is_empty() })
-                .collect(),
-            credits: read
-                .into_iter()
-                .map(|(role, written)| PreviewCredit {
-                    role: role.to_string(),
-                    candidates: name_candidates(&written, &known, &learned),
-                    written,
-                })
-                .collect(),
-            current,
-        })
-    })();
-    match result {
-        Ok(preview) => Json(preview).into_response(),
-        Err(e) => AppError(e).into_response(),
-    }
-}
-
-/// 貼った名前の候補。前に当てた名前があれば先頭に
-fn name_candidates(written: &str, known: &[(String, i64)], learned: &HashMap<String, String>) -> Vec<NameCandidate> {
-    let mut out: Vec<NameCandidate> = Vec::new();
-    if let Some(name) = learned.get(&credit_text::key(written)) {
-        let songs = known.iter().find(|(n, _)| n == name).map_or(0, |(_, songs)| *songs);
-        out.push(NameCandidate { name: name.clone(), songs, learned: true });
-    }
-    for m in credit_text::candidates(written, known) {
-        if !out.iter().any(|c| c.name == m.name) {
-            out.push(NameCandidate { name: m.name, songs: m.songs, learned: false });
-        }
-    }
-    out
-}
-
-#[derive(Deserialize)]
-struct EditCreditsRequest {
-    artist: String,
-    track: String,
-    /// 貼った原文（track_note に残す）
-    #[serde(default)]
-    text: String,
-    /// 確かめたあとのクレジット（名前は DB の名前に当てたもの）
-    credits: Vec<CreditPick>,
-}
-
-#[derive(Deserialize)]
-struct CreditPick {
-    role: String,
-    name: String,
-    /// 貼った文章での書き方。当て先をブラウザで選び直したときだけ送ってくる。あれば当てた名前を覚える
-    #[serde(default)]
-    written: String,
-}
-
-/// 曲のクレジットを置き換える
-async fn api_edit_credits(
-    State(st): State<Shared>,
-    headers: HeaderMap,
-    Json(req): Json<EditCreditsRequest>,
-) -> Response {
-    if let Err(denied) = authorize_edit(&st, &headers) {
-        return denied;
-    }
-    if req.text.chars().count() > MAX_NOTE_CHARS {
-        return error_response(StatusCode::BAD_REQUEST, "text is too long");
-    }
-    // 全部消すのはここではさせない（曲が credit_data から消えてしまう）
-    if req.credits.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "no credits");
-    }
-    if req.credits.len() > MAX_CREDITS {
-        return error_response(StatusCode::BAD_REQUEST, "too many credits");
-    }
-    let mut credits = Vec::with_capacity(req.credits.len());
-    let mut learned = Vec::new();
-    for c in &req.credits {
-        if !ROLES.contains(&c.role.as_str()) {
-            return error_response(StatusCode::BAD_REQUEST, &format!("unknown role: {}", c.role));
-        }
-        let Some(name) = non_empty(&c.name) else {
-            return error_response(StatusCode::BAD_REQUEST, "empty name");
-        };
-        if name.chars().count() > MAX_NAME_CHARS {
-            return error_response(StatusCode::BAD_REQUEST, "name is too long");
-        }
-        credits.push((c.role.clone(), name.to_string()));
-        let written = credit_text::key(&c.written);
-        if !written.is_empty() && c.written.chars().count() <= MAX_NAME_CHARS {
-            learned.push((written, name.to_string()));
-        }
-    }
-
-    let db = st.db.lock().unwrap();
-    if let Err(denied) = require_song(&db, &req.artist, &req.track) {
-        return denied;
-    }
-    let result = db
-        .replace_track_credits(&req.artist, &req.track, &credits, non_empty(&req.text))
-        .and_then(|_| db.remember_credit_names(&learned));
-    match result {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => AppError(e).into_response(),
     }
 }
