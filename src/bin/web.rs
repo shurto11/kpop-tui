@@ -395,6 +395,7 @@ async fn main() -> Result<()> {
         .route("/api/edit/note", put(api_edit_note))
         .route("/api/edit/track-genres", put(api_edit_track_genres))
         .route("/api/edit/genre-note", put(api_edit_genre_note))
+        .route("/api/edit/genre-name", put(api_edit_genre_name))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state);
 
@@ -1398,6 +1399,51 @@ async fn api_edit_genre_note(
     match result {
         Ok(Some(note)) => Json(note).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "genre not found"),
+        Err(e) => AppError(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EditGenreNameRequest {
+    from: String,
+    to: String,
+}
+
+/// ジャンル名を変える（曲のジャンルと、説明・時期・地域・種類の行）。to が既にあるジャンルなら曲はそちらにまとめる。
+/// 名前の規則は曲のジャンルと同じ（頭の # は落とす）。返すのは `{genre, songs}`（新しい名前と書き換えた曲の数）
+async fn api_edit_genre_name(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(req): Json<EditGenreNameRequest>,
+) -> Response {
+    if let Err(denied) = authorize_edit(&st, &headers) {
+        return denied;
+    }
+    let to = match clean_genre(&req.to) {
+        Ok(Some(to)) => to,
+        Ok(None) => return error_response(StatusCode::BAD_REQUEST, "genre name is empty"),
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+    };
+    if to == req.from {
+        return error_response(StatusCode::BAD_REQUEST, "nothing to change");
+    }
+    let db = st.db.lock().unwrap();
+    let result = (|| {
+        if !db.genre_counts()?.iter().any(|(g, _)| *g == req.from) {
+            return Ok(Err(error_response(StatusCode::NOT_FOUND, "genre not found")));
+        }
+        // まとめる先にも説明などがあると、どちらを残すか決められない
+        if db.get_genre_note(&req.from)?.is_some() && db.get_genre_note(&to)?.is_some() {
+            return Ok(Err(error_response(
+                StatusCode::CONFLICT,
+                "both genres have a description or era/region/type; clear one of them first",
+            )));
+        }
+        let songs = db.rename_genre(&req.from, &to)?;
+        Ok(Ok(Json(serde_json::json!({ "genre": to, "songs": songs })).into_response()))
+    })();
+    match result {
+        Ok(Ok(res) | Err(res)) => res,
         Err(e) => AppError(e).into_response(),
     }
 }

@@ -956,14 +956,103 @@ function renderGenre(d) {
     : panel('Songs', 0, el('div', { class: 'empty', text: 'このジャンルの曲はありません' }));
   setContent(
     viewTabs('genres'),
-    el('div', { class: 'song-head' },
-      el('span', { class: 'label', text: 'Genre' }),
-      el('span', { class: 'genre-title', text: `#${d.genre}` })
-    ),
+    genreHead(d),
     genreInfoPanels(d, refresh),
     genreNotePanel(d, refresh),
     songsView
   );
+}
+
+/**
+ * ジャンルのページの見出し。書けるときは「✎ 名前」でジャンル名を変えられる
+ * （曲のジャンルと説明・Era / Region / Type をまとめて書き換え、新しい名前のページに移る）。
+ * 既にあるジャンル名にすると曲はそちらにまとめる
+ */
+function genreHead(d) {
+  const head = el('div', { class: 'song-head' },
+    el('span', { class: 'label', text: 'Genre' }),
+    el('span', { class: 'genre-title', text: `#${d.genre}` })
+  );
+  // 書けるのは説明と同じく、曲か説明などのあるジャンルだけ
+  if (!(d.editable && (d.songs.length > 0 || !!d.note))) return head;
+  const editBtn = editButton('✎ 名前');
+  const slot = el('div', { class: 'genre-rename' });
+  head.append(editBtn, slot);
+  const close = () => { slot.replaceChildren(); editBtn.hidden = false; };
+
+  const open = () => {
+    const input = el('input', {
+      type: 'text',
+      maxlength: '40',
+      autocomplete: 'off',
+      autocapitalize: 'off',
+      spellcheck: 'false',
+      enterkeyhint: 'done',
+      'aria-label': 'ジャンル名',
+    });
+    input.value = d.genre;
+    const msg = el('div', { class: 'edit-msg' });
+    const save = el('button', { type: 'button', class: 'btn primary', text: '保存' });
+    let known = []; // /api/genres（まとめる先を調べる）
+    // 保存できる名前なら返す。できなければ null で、理由は msg に出す
+    const check = () => {
+      const name = input.value.trim().replace(/^#+/, '').trim();
+      msg.classList.remove('error');
+      msg.textContent = '';
+      const fail = (text) => { msg.textContent = text; msg.classList.add('error'); save.disabled = true; return null; };
+      if (!name || name === d.genre) { save.disabled = true; return null; }
+      const err = genreNameError(name) || (name.includes(',') ? 'ジャンル名にカンマは使えません' : null);
+      if (err) return fail(err);
+      const target = known.find((g) => g.genre === name);
+      if (target) {
+        if (d.note && (target.has_note || target.era || target.region || target.kind)) {
+          return fail(`#${name} にも説明か Era / Region / Type があるので、まとめられません（どちらかを消してから）`);
+        }
+        msg.textContent = `#${name}（${target.songs}曲）にまとめます`;
+      } else {
+        const similar = known.find((g) => g.genre !== d.genre && g.genre.toLowerCase() === name.toLowerCase());
+        if (similar) msg.textContent = `大文字・小文字だけ違う #${similar.genre} があります（まとめるなら同じ書き方に）`;
+      }
+      save.disabled = false;
+      return name;
+    };
+    api('/api/genres').then((rows) => { known = rows; check(); }).catch(() => {});
+    const submit = async () => {
+      const name = check();
+      if (!name) return;
+      save.disabled = true;
+      msg.classList.remove('error');
+      msg.textContent = '保存中…';
+      try {
+        const res = await editApi('PUT', '/api/edit/genre-name', { from: d.genre, to: name });
+        // 前の名前のページは空になるので、履歴ごと新しい名前のページに置き換える
+        location.replace(genreLink(res.genre));
+      } catch (e) {
+        showEditError(msg, e);
+        save.disabled = false;
+      }
+    };
+    input.addEventListener('input', check);
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return; // 変換中の Enter は確定だけ
+      if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      if (e.key === 'Escape') close();
+    });
+    save.addEventListener('click', submit);
+    slot.replaceChildren(el('div', { class: 'editor' },
+      input,
+      el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close })),
+      msg
+    ));
+    check();
+    input.focus();
+    input.select();
+  };
+  editBtn.addEventListener('click', () => {
+    editBtn.hidden = true;
+    withEditToken(slot, open, close);
+  });
+  return head;
 }
 
 /* ========== ジャンルの時期・地域・種類（ジャンルのページの Description の上の3つの枠で書く） ========== */

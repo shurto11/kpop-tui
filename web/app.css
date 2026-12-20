@@ -210,6 +210,12 @@ main {
 .genre-link { color: var(--accent); }
 .genre-link:hover { text-decoration: underline; }
 .song-head .genre-title { color: var(--accent); font-size: 17px; font-weight: 600; }
+/* ジャンル名の変更（見出しの下の行に開く） */
+.song-head .edit-btn { font-weight: 600; } /* 枠の見出しの ✎ 編集とそろえる */
+.genre-rename { flex-basis: 100%; }
+.genre-rename:empty { display: none; }
+.genre-rename > .editor { padding: 0; border-bottom: 0; }
+.genre-rename .edit-msg:empty { display: none; }
 
 .badge {
   display: inline-block;

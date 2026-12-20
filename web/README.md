@@ -1,7 +1,7 @@
 # kpop-web — ブラウザ版
 
 `kpop.db` をスマホのブラウザから閲覧・検索できるようにしたもの。Tailscale 経由で tailnet 内にだけ公開する。
-ブラウザから書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの説明・時期・地域・種類だけ（サーバーに `[web] edit_token` があるとき。[曲の説明・Full Credits の編集](#曲の説明full-credits-の編集)・[ジャンル](#ジャンル)）。
+ブラウザから書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの名前・説明・時期・地域・種類だけ（サーバーに `[web] edit_token` があるとき。[曲の説明・Full Credits の編集](#曲の説明full-credits-の編集)・[ジャンル](#ジャンル)）。
 
 ふだんは dynabook で DB の正を持つサーバーとして動いている（`config.toml` に `[web] token` があるとき）。
 そのときは kpop.db を読み書きで開き、TUI からの書き込みと写しの同期（`/api/sync/*`）も受け付ける。
@@ -102,7 +102,7 @@ TUI に合わせているところ:
 
 書き込みは JSON だけを受け付け、edit_token を `Authorization: Bearer` で要る。
 別のサイトのページからは、ブラウザが送る前の確認（CORS の preflight）で止まるので、tailnet 内のブラウザを踏み台にされても書き込めない。
-edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・Full Credits・ジャンルとジャンルの説明・時期・地域・種類に限っている。
+edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く鍵でできることを曲の説明・Full Credits・ジャンルとジャンルの名前・説明・時期・地域・種類に限っている。
 
 ## ジャンル
 
@@ -116,6 +116,12 @@ edit_token は TUI 用の `[web] token` とは別にし、ブラウザに置く�
   サーバーで HTML にして出す（`src/markdown.rs`）。生の HTML は書いた文字のまま出し、リンク・画像の先は http / https / mailto と
   スキームの無いもの（`#/genre/Pop` など）だけ通す。外へのリンクは新しいタブで開く。空にして保存すると消える。
   説明は `genre_note` に入る（曲か説明のあるジャンルだけ書ける）。
+- **ジャンル名の変更**: ジャンルのページの見出しの「✎ 名前」。そのジャンルの曲すべての `genres` の名前と、
+  説明・時期・地域・種類（`genre_note` の行）をまとめて書き換え、新しい名前のページに移る（前の名前のページは履歴から消える）。
+  名前の規則は曲のジャンルと同じ（空白・カンマは使えない、40文字まで、頭の `#` は落とす）。大文字・小文字だけの変更もできる。
+  既にあるジャンル名にすると、曲はそちらにまとめる（同じ曲に2つ並んだら1つにする）。入力中に「#X（N曲）にまとめます」と出る。
+  両方のジャンルに説明か時期・地域・種類があるとまとめられない（どちらかを消してから）。大文字・小文字だけ違うジャンルがあれば知らせる。
+  ほかのジャンルの説明に書いた `#/genre/<前の名前>` のリンクは書き換えない。
 - **時期・地域・種類**: ジャンルのページの説明の上の Era・Region・Type の枠（まだ書いていない枠は「—」）。
   どの枠の「✎ 編集」を押しても3つとも入力欄に替わり、枠の下の「保存」でまとめて保存する。空にした欄は消える。
   書いたまま保存する自由な文字（`1980年代後半`・`米国・ボルチモア`・`Bass Music` など。空白・改行は1つの空白にまとめ、60文字まで）。
@@ -179,6 +185,7 @@ claude = "/home/<user>/.local/bin/claude"
 | `GET /api/edit/check` | edit_token が合っているか（ブラウザで覚える前に確かめる） |
 | `PUT /api/edit/note` | 曲の説明か Full Credits を書き換える（`{artist, track, description?, credits_text?}`。送った欄だけ。空なら消す）。返すのは書き換えたあとの `note` |
 | `PUT /api/edit/track-genres` | 曲のジャンルを書き換える（`{artist, track, genres: [...]}`。空なら消す。空白・カンマ入り・41文字以上・21個以上は 400）。返すのは `{genres}` |
+| `PUT /api/edit/genre-name` | ジャンル名を変える（`{from, to}`。曲の `genres` と `genre_note` の行。to が既にあれば曲はそちらにまとめる。名前の規則に合わなければ 400、from が無ければ 404、両方に説明などがあれば 409）。返すのは `{genre, songs}`（新しい名前と書き換えた曲の数） |
 | `PUT /api/edit/genre-note` | ジャンルの説明か時期・地域・種類を書き換える（`{genre, description?, era?, region?, kind?}`。送った欄だけ。`era`・`region`・`kind` は3つまとめて送る。空なら消す。説明は Markdown。時期などは61文字以上で 400。曲も説明なども無いジャンルは 404）。返すのは書き換えたあとの `note`（`html` 付き。全部消えたら null） |
 
 曲詳細（`/api/home`・`/api/search/track`）には `note`（`description`・`description_ja`・`credits_text`）、
@@ -196,5 +203,5 @@ TUI との同期用（`[web] token` があるときだけ。`Authorization: Bear
 ## 未実装
 
 書き込み系（Input / AutoAdd / Genius スクレイピング / Quiz）はTUI版のみ。
-ブラウザ版で書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの説明・時期・地域・種類だけ（Credits・TrackData の BPM や SOTY / AOTY の切り替えなども TUI のみ）。
+ブラウザ版で書き込めるのは曲の説明・Full Credits・ジャンルと、ジャンルの名前・説明・時期・地域・種類だけ（Credits・TrackData の BPM や SOTY / AOTY の切り替えなども TUI のみ）。
 曲の再生（`c` / `x`）もできないので、Spotify で開くリンクを使う。

@@ -1400,6 +1400,52 @@ impl Database {
         self.set_genre_columns(genre, &[("era", era), ("region", region), ("kind", kind)])
     }
 
+    /// ジャンル名を変える（ブラウザ版）。曲の genres の中の from を to に書き換え、genre_note の行も移す。
+    /// to が既にあるジャンルなら、曲はそちらにまとめる（同じ曲に2つ並ばないようにする）。
+    /// 両方に genre_note の行があるときはまとめ方が決められないので、何も変えずに Err。
+    /// 名前は書いたままで比べる（`Jazz` → `JAZZ` のような大文字・小文字だけの変更もできる）。返すのは書き換えた曲の行数
+    pub fn rename_genre(&self, from: &str, to: &str) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if self.has_table("genre_note")? {
+            let has_note = |g: &str| -> Result<bool> {
+                Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM genre_note WHERE genre = ?1)", [g], |r| r.get(0))?)
+            };
+            if has_note(from)? {
+                if has_note(to)? {
+                    anyhow::bail!("both #{from} and #{to} have a description or era/region/type");
+                }
+                self.conn.execute("UPDATE genre_note SET genre = ?2 WHERE genre = ?1", params![from, to])?;
+            }
+        }
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare("SELECT id, genres FROM track_data WHERE genres IS NOT NULL AND genres != ''")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut changed = 0;
+        for (id, genres) in rows {
+            let genres = parse_genres(&genres);
+            if !genres.iter().any(|g| g == from) {
+                continue;
+            }
+            let mut renamed: Vec<String> = Vec::with_capacity(genres.len());
+            for g in genres {
+                let g = if g == from { to.to_string() } else { g };
+                if !renamed.contains(&g) {
+                    renamed.push(g);
+                }
+            }
+            self.conn
+                .execute("UPDATE track_data SET genres = ?2 WHERE id = ?1", params![id, genres_to_string(&renamed)])?;
+            changed += 1;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// genre_note の列を書き換える。どれも変わらなければ書き込まない（通し番号を進めない）。
     /// 説明も時期・地域・種類も無くなったら行ごと消す
     fn set_genre_columns(&self, genre: &str, values: &[(&str, Option<&str>)]) -> Result<()> {
@@ -2890,6 +2936,54 @@ mod genre_tests {
         db.set_genre_info("HIPHOP", None, None, None).unwrap();
         assert_eq!(db.rev().unwrap(), rev);
         assert!(db.get_genre_note("HIPHOP").unwrap().is_none());
+    }
+
+    #[test]
+    fn rename_genre_rewrites_songs_and_moves_the_note() {
+        let db = db_with_songs();
+        let set = |track: &str, genres: &[&str]| {
+            let genres: Vec<String> = genres.iter().map(|g| g.to_string()).collect();
+            db.set_track_genres("IVE", track, &genres).unwrap();
+        };
+        let genres_of = |track: &str| db.get_song_add("IVE", track).unwrap().unwrap().genres.unwrap_or_default();
+        set("I AM", &["Pop", "HIPHOP"]);
+        set("Kitsch", &["Pop"]);
+        db.set_genre_description("Pop", Some("明るい")).unwrap();
+        db.set_genre_info("Pop", Some("1950年代〜"), None, None).unwrap();
+
+        let rev = db.rev().unwrap();
+        assert_eq!(db.rename_genre("Pop", "KPOP").unwrap(), 2);
+        assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
+        assert!(db.genre_songs("Pop").unwrap().is_empty());
+        assert_eq!(db.genre_songs("KPOP").unwrap().len(), 2);
+        assert_eq!(genres_of("I AM"), ["KPOP", "HIPHOP"], "並びはそのまま");
+        assert!(db.get_genre_note("Pop").unwrap().is_none());
+        let note = db.get_genre_note("KPOP").unwrap().unwrap();
+        assert_eq!((note.description.as_deref(), note.era.as_deref()), (Some("明るい"), Some("1950年代〜")));
+
+        // 大文字・小文字だけの変更
+        assert_eq!(db.rename_genre("KPOP", "Kpop").unwrap(), 2);
+        assert!(db.get_genre_note("Kpop").unwrap().is_some());
+
+        // 既にあるジャンルにまとめる。同じ曲に2つ並ばない
+        assert_eq!(db.rename_genre("HIPHOP", "Kpop").unwrap(), 1);
+        assert_eq!(genres_of("I AM"), ["Kpop"]);
+        assert_eq!(db.genre_songs("Kpop").unwrap().len(), 2);
+
+        // 両方に説明などがあるとまとめず、何も変えない
+        set("I AM", &["Kpop", "Rock"]);
+        db.set_genre_info("Rock", None, Some("米国"), None).unwrap();
+        let rev = db.rev().unwrap();
+        assert!(db.rename_genre("Rock", "Kpop").is_err());
+        assert_eq!(db.rev().unwrap(), rev);
+        assert_eq!(genres_of("I AM"), ["Kpop", "Rock"]);
+        assert!(db.get_genre_note("Rock").unwrap().is_some());
+
+        // 同じ名前・無いジャンルは何もしない
+        let rev = db.rev().unwrap();
+        assert_eq!(db.rename_genre("Kpop", "Kpop").unwrap(), 0);
+        assert_eq!(db.rename_genre("NoSuchGenre", "Other").unwrap(), 0);
+        assert_eq!(db.rev().unwrap(), rev);
     }
 
     #[test]

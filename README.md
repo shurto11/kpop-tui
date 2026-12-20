@@ -66,7 +66,7 @@ token = "..."        # サーバーの [web] token と同じもの
 
 [web]                # サーバー側（kpop-web）: あれば DB の正として TUI からの書き込みを受け付ける
 token = "..."        # `openssl rand -hex 32` などで作る
-edit_token = "..."   # あればブラウザ版から曲の説明・Full Credits・ジャンル、ジャンルの説明・時期・地域・種類を書き込める（token とは別のもの）
+edit_token = "..."   # あればブラウザ版から曲の説明・Full Credits・ジャンル、ジャンルの名前・説明・時期・地域・種類を書き込める（token とは別のもの）
 
 [translate]          # サーバー側（kpop-web）: あればブラウザ版で貼った曲の説明を日本語に訳す
 claude = "/home/<user>/.local/bin/claude"  # Claude Code（ログイン済みのもの）。systemd から動かすので絶対パスで
@@ -414,7 +414,7 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 サーバーの `kpop-web` がブラウザ版も配る。tailnet 内の端末（スマホなど）から
 `https://kpop.yoshu.닷넷/` を開くと、閲覧・検索できる。
 サーバーの config.toml に `[web] edit_token` があれば、曲の画面で説明と Full Credits（Melon などから貼った詳しいクレジット）、
-曲のジャンル、ジャンルの説明（Markdown）と時期・地域・種類も書き込める（ほかの書き込みは TUI だけ）。
+曲のジャンル、ジャンルの名前・説明（Markdown）・時期・地域・種類も書き込める（ほかの書き込みは TUI だけ）。
 ジャンルのタグからは、そのジャンルの説明と曲の一覧のページに飛べる（View > Genre に一覧）。
 `[translate] claude` もあれば、貼った説明をサーバーの Claude Code が日本語に訳し、原文と切り替えて読める。
 ここで書いた説明・Full Credits・ジャンルの説明は TUI でも読める（[曲の説明・Full Credits（読むだけ）](#曲の説明full-credits読むだけ)・[View](#view)）。
