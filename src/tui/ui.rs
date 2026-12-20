@@ -1,14 +1,14 @@
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap, BarChart, Bar, BarGroup},
     Frame,
 };
 use unicode_width::UnicodeWidthChar;
 
 use chrono::{Datelike, Local, NaiveDate};
-use crate::tui::app::{App, AutoAddBpmStatus, AutoAddPhase, AutoAddRow, AutoAddStatus, Mode, Screen, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
+use crate::tui::app::{App, AutoAddBpmStatus, AutoAddPhase, AutoAddRow, AutoAddStatus, Mode, NotePanel, Screen, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
 use crate::ranking::{RankBy, WriterRank, ROLES};
 
 /// AOTY/SOTY用の金色
@@ -149,6 +149,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         Screen::ViewLog => "View > Log",
         Screen::ViewCreditData => "View > CreditData",
         Screen::ViewTrackData => "View > TrackData",
+        Screen::ViewGenre => "View > Genre",
+        Screen::ViewGenreResult { genre } => {
+            return draw_header_with_name(frame, "View > Genre", &format!("#{genre}"), area);
+        }
         Screen::ViewArtistData => "View > ArtistData",
         Screen::ViewWriterData => "View > WriterData",
         Screen::RankingMenu => "Ranking",
@@ -262,6 +266,12 @@ fn draw_main(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         Screen::ViewTrackData => {
             draw_track_table(frame, app, area);
+        }
+        Screen::ViewGenre => {
+            draw_genre_table(frame, app, area);
+        }
+        Screen::ViewGenreResult { .. } => {
+            draw_genre_result(frame, app, area);
         }
         Screen::SearchWriterResult { .. } => {
             draw_writer_result(frame, app, area);
@@ -384,6 +394,12 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                 Screen::ViewTrackData => {
                     "j/k: Move  h/l: Column  s: Sort  S/A: SOTY/AOTY only  y: Toggle AOTY (Album) / SOTY (Track)  Enter: Detail  e: Edit  c: Play  /: Search  Esc: Back"
                 }
+                Screen::ViewGenre => {
+                    "j/k: Move  l/Enter: Genre  /: Search  h: Back  q: Menu  Q/^C: Quit"
+                }
+                Screen::ViewGenreResult { .. } => {
+                    "j/k: Move  l/Enter: Detail  c: Play  /: Search  h: Back  q: Menu  Q/^C: Quit"
+                }
                 Screen::ViewArtistData => {
                     "j/k: Move  v: Visual  e: Edit  u: Undo  Ctrl+r: Redo  /: Search  h: Back  q: Menu"
                 }
@@ -421,6 +437,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Visual => "j/k: Move item  d: Delete  u: Undo  Ctrl+r: Redo  Esc/v: Exit",
     };
 
+    let hints = match app.mode {
+        Mode::Normal => note_hints(app, hints),
+        _ => hints.to_string(),
+    };
+
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(hints, Style::default().fg(Color::DarkGray)),
         Span::styled(&spotify_indicator, Style::default().fg(Color::Yellow)),
@@ -428,6 +449,28 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     .block(Block::default().borders(Borders::ALL));
 
     frame.render_widget(footer, area);
+}
+
+/// 文章の枠（Description など）のある画面のキーヒント。
+/// 枠を選んでいればスクロールのキー、一覧を選んでいれば画面のキーの「j/k: Move」の次に Tab で選べる枠を足す
+fn note_hints(app: &App, base: &str) -> String {
+    let panels = app.note_panels();
+    if panels.is_empty() {
+        return base.to_string();
+    }
+    let toggle = if app.has_description_ja() { "  t: 原文/日本語" } else { "" };
+    if app.focused_note().is_some() {
+        return format!("j/k: Scroll  ^d/^u: Half page  gg/G: Top/Bottom  Tab: Next{toggle}  h: Back  q: Menu  Q/^C: Quit");
+    }
+    let names: Vec<&str> = panels.iter().map(|p| note_panel_name(*p)).collect();
+    base.replacen("  ", &format!("  Tab: {}{toggle}  ", names.join("/")), 1)
+}
+
+fn note_panel_name(panel: NotePanel) -> &'static str {
+    match panel {
+        NotePanel::Description | NotePanel::GenreDescription => "Description",
+        NotePanel::FullCredits => "Full Credits",
+    }
 }
 
 /// メニュー描画
@@ -543,8 +586,17 @@ fn draw_main_menu(frame: &mut Frame, app: &mut App, area: Rect) {
     // Around-The-Day Drops
     draw_around_day(frame, app, top_chunks[2], "Around-The-Day Drops");
 
-    // メニュー
-    draw_menu(frame, app, chunks[2]);
+    // メニュー。曲の Description・Full Credits があれば右に並べる（上の TrackData・Around-The-Day Drops と同じ幅）
+    if app.note_panels().is_empty() {
+        draw_menu(frame, app, chunks[2]);
+    } else {
+        let bottom = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(22), Constraint::Fill(2)])
+            .split(chunks[2]);
+        draw_menu(frame, app, bottom[0]);
+        draw_song_notes(frame, app, bottom[1], Direction::Horizontal);
+    }
 }
 
 /// フォーム描画
@@ -2288,8 +2340,19 @@ fn draw_song_result(frame: &mut Frame, app: &mut App, area: Rect) {
     // Plays
     draw_plays(frame, app, top_chunks[3]);
 
+    // 下半分: 左に Credits、右に Description（上）と Full Credits（下）。どちらも無ければ Credits だけ（ブラウザ版と同じ）
+    let credit_area = if app.note_panels().is_empty() {
+        chunks[1]
+    } else {
+        let bottom = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(chunks[1]);
+        draw_song_notes(frame, app, bottom[1], Direction::Vertical);
+        bottom[0]
+    };
+
     // Credits テーブル（実際の領域に合わせてvisible_rowsを再計算）
-    let credit_area = chunks[1];
     let table_height = credit_area.height as usize;
     if table_height > 3 {
         app.visible_rows = table_height - 3;
@@ -2339,6 +2402,198 @@ fn draw_song_result(frame: &mut Frame, app: &mut App, area: Rect) {
     .block(Block::default().borders(Borders::ALL).title("Credits"));
 
     frame.render_widget(table, credit_area);
+}
+
+/// 曲の Description と Full Credits（中身のあるものだけ）を area に並べる。
+/// 横に並べるときは同じ幅。縦に並べるときは、短いほうを中身の高さにして残りを長いほうに回す（どちらも長ければ半分ずつ）
+fn draw_song_notes(frame: &mut Frame, app: &mut App, area: Rect, direction: Direction) {
+    let panels = app.note_panels();
+    let constraints = match (direction, panels.as_slice()) {
+        (Direction::Vertical, [first, second]) => {
+            let width = area.width.saturating_sub(2);
+            let need = |panel| note_line_count(app, panel, width).saturating_add(2);
+            let (a, b) = (need(*first), need(*second));
+            let half = area.height / 2;
+            if a <= half || a.saturating_add(b) <= area.height {
+                vec![Constraint::Length(a), Constraint::Fill(1)]
+            } else if b <= area.height - half {
+                vec![Constraint::Fill(1), Constraint::Length(b)]
+            } else {
+                vec![Constraint::Fill(1), Constraint::Fill(1)]
+            }
+        }
+        _ => vec![Constraint::Fill(1); panels.len()],
+    };
+    let chunks = Layout::default().direction(direction).constraints(constraints).split(area);
+    for (i, panel) in panels.into_iter().enumerate() {
+        draw_note_panel(frame, app, chunks[i], i, panel);
+    }
+}
+
+/// 文章の枠の見出しと中身（折り返す前）。
+/// 曲の説明は日本語訳があれば訳（t で原文）。ジャンルの説明は Markdown を文字の飾りにする
+fn note_content(app: &App, panel: NotePanel) -> (Line<'static>, Text<'static>) {
+    let note = app.song_note.as_ref();
+    let (title, text) = match panel {
+        NotePanel::Description => {
+            let original = note.and_then(|n| n.description.as_deref()).unwrap_or("");
+            match note.and_then(|n| n.description_ja.as_deref()) {
+                Some(ja) => {
+                    let on = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                    let off = Style::default().fg(Color::DarkGray);
+                    let (orig_style, ja_style) = if app.note_original { (on, off) } else { (off, on) };
+                    let title = Line::from(vec![
+                        Span::raw("Description "),
+                        Span::styled("原文", orig_style),
+                        Span::styled("/", off),
+                        Span::styled("日本語", ja_style),
+                    ]);
+                    (title, plain_text(if app.note_original { original } else { ja }))
+                }
+                None => (Line::from("Description"), plain_text(original)),
+            }
+        }
+        NotePanel::FullCredits => {
+            (Line::from("Full Credits"), plain_text(note.and_then(|n| n.credits_text.as_deref()).unwrap_or("")))
+        }
+        NotePanel::GenreDescription => {
+            let md = app.genre_note.as_ref().map(|n| n.description.as_str()).unwrap_or("");
+            (Line::from("Description"), crate::tui::markdown::to_text(md))
+        }
+    };
+    (title, text)
+}
+
+/// 文章の枠の中身を width で折り返したときの行数
+fn note_line_count(app: &App, panel: NotePanel, width: u16) -> u16 {
+    let lines = crate::tui::wrap::wrap_text(&note_content(app, panel).1, width).len();
+    lines.min(u16::MAX as usize) as u16
+}
+
+/// 貼ったままの文章。タブは幅が無いので空白にする
+fn plain_text(s: &str) -> Text<'static> {
+    Text::from(s.trim_end().replace('\t', "    "))
+}
+
+/// 文章の枠。折り返して出し、はみ出す分は Tab で選んで j/k でスクロールする（どこを見ているかは右下に出す）。
+/// index は app.note_panels() の中の位置。選んでいる枠は枠線を黄色にする
+fn draw_note_panel(frame: &mut Frame, app: &mut App, area: Rect, index: usize, panel: NotePanel) {
+    let (title, text) = note_content(app, panel);
+    let height = area.height.saturating_sub(2);
+    let lines = crate::tui::wrap::wrap_text(&text, area.width.saturating_sub(2));
+    let total = lines.len().min(u16::MAX as usize) as u16;
+    // j/k・G は末尾を気にせず動かすので、ここで詰める
+    let scroll = app.note_scroll[index].min(total.saturating_sub(height));
+    app.note_scroll[index] = scroll;
+    app.note_height[index] = height;
+
+    let focused = app.focused_note() == Some(index);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(if focused { Color::Yellow } else { Color::DarkGray }));
+    if total > height {
+        block = block.title_bottom(Line::from(format!(" {}-{}/{} ", scroll + 1, scroll + height, total)).right_aligned());
+    }
+    frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
+}
+
+/// View > Genre: ジャンルの一覧（曲の多い順）
+fn draw_genre_table(frame: &mut Frame, app: &App, area: Rect) {
+    let header = Row::new(vec!["Genre", "Songs", "Note"])
+        .style(Style::default().add_modifier(Modifier::BOLD))
+        .height(1);
+
+    let end = (app.list_offset + app.visible_rows).min(app.genres.len());
+    let rows: Vec<Row> = app.genres[app.list_offset..end]
+        .iter()
+        .enumerate()
+        .map(|(i, (genre, songs, has_note))| {
+            let style = row_style(app, app.list_offset + i);
+            Row::new(vec![
+                format!("#{genre}"),
+                songs.to_string(),
+                if *has_note { "✓".to_string() } else { String::new() },
+            ])
+            .style(style)
+        })
+        .collect();
+
+    // ジャンル名は短いので、いちばん長い名前に合わせる（広げると Songs・Note が名前から離れて読みにくい）
+    let name_width = app.genres.iter().map(|(g, _, _)| display_width_up_to(g, usize::MAX) + 3).max().unwrap_or(0).max(8);
+    let table = Table::new(rows, [Constraint::Length(name_width), Constraint::Length(7), Constraint::Length(4)])
+        .header(header)
+        .block(Block::default().borders(Borders::ALL).title(format!("Genre ({})", app.genres.len())));
+    frame.render_widget(table, area);
+}
+
+/// ジャンルのページ: 上に説明（あれば）、下にそのジャンルの曲（新しい順）
+fn draw_genre_result(frame: &mut Frame, app: &mut App, area: Rect) {
+    let songs_area = if app.genre_note.is_some() {
+        // 説明は中身の高さまで、ただし半分まで（残りはスクロール）
+        let need = note_line_count(app, NotePanel::GenreDescription, area.width.saturating_sub(2)).saturating_add(2);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(need.min(area.height / 2).max(3)), Constraint::Min(0)])
+            .split(area);
+        draw_note_panel(frame, app, chunks[0], 0, NotePanel::GenreDescription);
+        chunks[1]
+    } else {
+        area
+    };
+
+    // 曲の表の実際の高さに合わせてvisible_rowsを再計算（枠2行 + 見出し1行）
+    let table_height = songs_area.height as usize;
+    if table_height > 3 {
+        app.visible_rows = table_height - 3;
+    }
+    if app.list_index >= app.list_offset + app.visible_rows {
+        app.list_offset = app.list_index + 1 - app.visible_rows;
+    }
+
+    let header = Row::new(vec!["Date", "Artist", "Track", "Album", "Genre", "BPM", "Plays"])
+        .style(Style::default().add_modifier(Modifier::BOLD))
+        .height(1);
+    let gold = |on: bool| if on { Style::default().fg(GOLD) } else { Style::default() };
+    let end = (app.list_offset + app.visible_rows).min(app.genre_songs.len());
+    let rows: Vec<Row> = app.genre_songs[app.list_offset..end]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let style = row_style(app, app.list_offset + i);
+            let plays = app
+                .play_counts
+                .get(&(t.artist.clone(), t.track.clone()))
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            Row::new(vec![
+                Cell::from(t.date.clone().unwrap_or_default()),
+                Cell::from(t.artist.clone()),
+                Cell::from(t.track.clone()).style(gold(t.is_soty)),
+                Cell::from(t.album.clone().unwrap_or_default()).style(gold(t.is_aoty)),
+                Cell::from(t.genres.as_ref().map(|g| crate::models::genres_display(g)).unwrap_or_default()),
+                Cell::from(t.bpm.clone().unwrap_or_default()),
+                Cell::from(plays),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(10), // Date
+            Constraint::Percentage(16), // Artist
+            Constraint::Percentage(22), // Track
+            Constraint::Percentage(20), // Album
+            Constraint::Percentage(17), // Genre
+            Constraint::Percentage(7),  // BPM
+            Constraint::Percentage(8),  // Plays
+        ],
+    )
+    .header(header)
+    .block(Block::default().borders(Borders::ALL).title(format!("Songs ({})", app.genre_songs.len())));
+    frame.render_widget(table, songs_area);
 }
 
 /// Around-The-Day Drops描画

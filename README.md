@@ -95,6 +95,7 @@ MainMenu ─ Today's Drops
 │   ├── Log          入力順（新しい順）
 │   ├── CreditData   Artist 順 → 日付順
 │   ├── TrackData    全件 / SOTY / AOTY、列ごとに並べ替え可（再生回数付き）
+│   ├── Genre        ジャンルの一覧 → ジャンルのページ（説明と曲）
 │   ├── ArtistData   Label 順（並べ替え可）
 │   └── WriterData
 ├── Ranking
@@ -107,6 +108,20 @@ MainMenu ─ Today's Drops
 今日と同じ月日にリリースされた曲を1曲ランダムに選び、クレジット・TrackData・
 Spotify のジャケット（ASCII アート）を表示する。該当曲がなければ最新の曲を表示する。
 あわせて、その曲のリリース日の前後1日に出た曲を **Around-The-Day Drops** として並べる。
+
+### 曲の説明・Full Credits（読むだけ）
+
+MainMenu（とその下の Input / Search / View / Ranking のメニュー）と TrackSearch の曲の画面には、
+ブラウザ版で書いた曲の **Description**（説明）と **Full Credits**（貼ったままの詳しいクレジット）も出す。
+TUI からは書き換えない（書くのはブラウザ版だけ。[ブラウザ版（kpop-web）](#ブラウザ版kpop-web)）。
+どちらも無い曲では枠を出さず、画面は今までと同じ。
+
+- MainMenu ではメニューの右に Description と Full Credits を横に並べる。
+  TrackSearch では下半分の左に Credits、右に Description（上）と Full Credits（下）（ブラウザ版の広い画面と同じ）。
+- 説明に日本語訳があれば訳を出し、`t` で原文と切り替える（枠の見出しの `原文/日本語` の黄色いほうを出している）。
+- 枠に収まらないときは `Tab` で枠を選び（枠線が黄色になる）、`j` / `k`・`Ctrl+d` / `Ctrl+u`・`gg` / `G` でスクロールする。
+  枠の右下にどこを見ているか（`1-6/9` なら9行のうち1〜6行目）を出す。もう一度 `Tab` を押すと次の枠、最後の枠の次は一覧に戻る。
+- 日本語・韓国語はどこでも折り返し、英語などは単語の切れ目で折り返す。句読点・閉じ括弧は行頭に来ないよう前の文字と一緒に送る。
 
 ### Input
 
@@ -147,6 +162,15 @@ Spotify のジャケット（ASCII アート）を表示する。該当曲がな
   曲のリストにも曲ごとの再生回数を出す。
 - **TrackSearch** — Artist → Track を補完付きで選び、Role ごとの作家とその曲数、TrackData を表示する。
   MainMenu と同じ Around-The-Day Drops と、その曲の再生回数（Plays）も並べる。
+
+### View
+
+- **Log / CreditData / TrackData / ArtistData / WriterData** — 各テーブルの一覧。
+- **Genre** — ジャンルの一覧（曲の数、説明があるか `✓`）。曲の多い順（同じなら名前順。ブラウザ版の View > Genre と同じ）。
+  `l` / `Enter` でジャンルのページに移る。ジャンルのページは上にジャンルの説明、下にそのジャンルの曲（新しい順。再生回数付き）。
+  曲の行で `l` / `Enter` を押すと TrackSearch と同じ曲の画面に移る。
+  説明はブラウザ版で書いた Markdown を、見出し・太字・箇条書き・表などは文字の飾りや記号で、リンクは飛び先を添えて出す
+  （生の HTML は書いた文字のまま）。読むだけで、書き換えるのはブラウザ版。長ければ曲の画面と同じく `Tab` で選んでスクロールする。
 
 ### Ranking
 
@@ -197,9 +221,12 @@ Artist → Track を補完から選んで答える。`p` でパス。
 | Log | `e` アルバム名を編集、`d` 曲を削除、`r` 削除を取り消す、`l` 作家へ |
 | CreditData | `l` 作家へ |
 | TrackData | `h`/`l` 列を移動、`s` 選択中の列で並べ替え（押すたびに昇順 ⇄ 降順）、`S` / `A` SOTY / AOTY で絞り込み（並べ替えはそのまま）、`y` Album 列なら AOTY・Track 列なら SOTY を切り替え、`Enter` 詳細、`e` 編集 |
+| Genre | `l` / `Enter` ジャンルのページへ |
+| ジャンルのページ | `l` / `Enter` 曲の詳細、`c` 再生、`Tab` 説明の枠を選ぶ（選んでいる間は `j`/`k`・`Ctrl+d`/`Ctrl+u`・`gg`/`G` でスクロール） |
 | ArtistData | `v` ビジュアルモード（`j`/`k` で並べ替え、`d` 削除）、`e` 編集、`u` / `Ctrl+r` 元に戻す / やり直す |
 | WriterData | `l` 曲一覧、`e` 編集 |
 | Ranking > Writer | `Tab` 曲数 ⇄ 再生回数、`r` / `R` Role の絞り込み（全 Role → lyricist → composer → arranger → writer）、`l` / `Enter` 作家へ、`c` その作家のいちばん再生した曲を再生 |
+| MainMenu・TrackSearch 結果 | `Tab` Description / Full Credits の枠を選ぶ（選んでいる間は `j`/`k`・`Ctrl+d`/`Ctrl+u`・`gg`/`G` でスクロール）、`t` 説明の原文 ⇄ 日本語訳 |
 | WriterSearch 結果 | `l` 曲の詳細、`e` WriterData を編集 |
 | WriterAka | `Space` 紐付けの切り替え、`d` ペアを一覧から外す |
 | Quiz | `i` 回答入力、`p` パス |
@@ -390,6 +417,7 @@ python3 -c "import sqlite3; sqlite3.connect('kpop.db').executescript(open('kpop.
 曲のジャンル、ジャンルの説明（Markdown）も書き込める（ほかの書き込みは TUI だけ）。
 ジャンルのタグからは、そのジャンルの説明と曲の一覧のページに飛べる（View > Genre に一覧）。
 `[translate] claude` もあれば、貼った説明をサーバーの Claude Code が日本語に訳し、原文と切り替えて読める。
+ここで書いた説明・Full Credits・ジャンルの説明は TUI でも読める（[曲の説明・Full Credits（読むだけ）](#曲の説明full-credits読むだけ)・[View](#view)）。
 `https://dynabook.tail03bd8e.ts.net:8788/` でも同じものが開ける。
 再生回数（TrackData の Plays 列・曲検索の Plays 枠・WriterSearch の `plays` 行）と Ranking > Writer も TUI と同じように見られる。
 Writer の画面では、作家の Instagram（Genius に登録があるもの）へのリンクと最近の投稿の埋め込みも見られる（ブラウザ版だけ）。
@@ -430,7 +458,9 @@ src/
 └── tui/
     ├── app.rs     画面と状態
     ├── input.rs   キー入力の処理
-    └── ui.rs      描画
+    ├── ui.rs      描画
+    ├── markdown.rs ジャンルの説明（Markdown）を TUI の文字にする
+    └── wrap.rs    文章の枠の折り返し（日本語・韓国語はどこでも、英語は単語で）
 web/               ブラウザ版のフロントエンド（バイナリに埋め込み）
 scripts/           サーバーへの入れ替え、ブラウザ版の起動、データのバックアップ
 deploy/            サーバーの systemd unit（kpop-web、1時間ごとのバックアップ）

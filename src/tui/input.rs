@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::models::{ArtistData, BpmTrackInfo, Credit, CreditData, ScrapedSongInfo, TrackData, WriterData, check_genre_name, parse_genres, genres_to_string};
 use crate::scraper::{fetch_genius, make_url, search_songbpm};
 use crate::ranking::ROLES;
-use crate::tui::app::{App, AutoAddBpmStatus, AutoAddMsg, AutoAddPhase, AutoAddRow, AutoAddStatus, FormField, Mode, Screen, TrackFilter, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
+use crate::tui::app::{App, AutoAddBpmStatus, AutoAddMsg, AutoAddPhase, AutoAddRow, AutoAddStatus, FormField, Mode, NotePanel, Screen, TrackFilter, AUTO_ADD_DETAIL_FIELDS, RELEASE_OPTIONS, TRACK_COLUMNS};
 
 /// キー入力を処理
 pub fn handle_key(app: &mut App, key: KeyEvent) {
@@ -31,6 +31,11 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
     if app.pending_g {
         app.pending_g = false;
         if key.code == KeyCode::Char('g') {
+            // 文章の枠を選んでいれば、その枠の先頭へ
+            if let Some(i) = app.focused_note() {
+                app.note_scroll[i] = 0;
+                return;
+            }
             // gg: 先頭に移動
             app.list_index = 0;
             app.list_offset = 0;
@@ -68,6 +73,11 @@ fn handle_normal_mode(app: &mut App, key: KeyEvent) {
         if app.auto_add_detail_focus && handle_auto_add_detail_key(app, key) {
             return;
         }
+    }
+
+    // 曲の Description・Full Credits、ジャンルの説明: Tabで枠を選んでスクロール、tで原文⇄日本語訳
+    if handle_note_key(app, key) {
+        return;
     }
 
     // ViewTrackData: h/lで列を移動、sで並べ替え、yでAOTY/SOTY、S/Aで絞り込み
@@ -752,6 +762,23 @@ fn execute_search(app: &mut App) {
                 }
             }
         }
+        Screen::ViewGenre => {
+            for (i, (genre, _, _)) in app.genres.iter().enumerate() {
+                if genre.to_lowercase().contains(q) {
+                    app.search_match_indices.push(i);
+                }
+            }
+        }
+        Screen::ViewGenreResult { .. } => {
+            for (i, t) in app.genre_songs.iter().enumerate() {
+                if t.artist.to_lowercase().contains(q)
+                    || t.track.to_lowercase().contains(q)
+                    || t.album.as_deref().unwrap_or("").to_lowercase().contains(q)
+                {
+                    app.search_match_indices.push(i);
+                }
+            }
+        }
         Screen::ViewArtistData => {
             for (i, a) in app.artists.iter().enumerate() {
                 if a.artist.to_lowercase().contains(q)
@@ -952,6 +979,45 @@ fn handle_track_table_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         _ => return false,
+    }
+    true
+}
+
+/// 文章の枠（曲の Description・Full Credits、ジャンルの説明）。読むだけで、TUI からは書き換えない。
+/// Tabで一覧 → 枠 → … → 一覧と選び、枠を選んでいる間は j/k・Ctrl+d/u・gg/G でその枠をスクロールする
+/// （gg は handle_normal_mode の頭で見る）。tで曲の説明の原文⇄日本語訳。処理したらtrue
+fn handle_note_key(app: &mut App, key: KeyEvent) -> bool {
+    let panels = app.note_panels();
+    if panels.is_empty() {
+        return false;
+    }
+    let choices = panels.len() + 1;
+    match key.code {
+        KeyCode::Tab => app.note_focus = (app.note_focus + 1) % choices,
+        KeyCode::BackTab => app.note_focus = (app.note_focus + choices - 1) % choices,
+        KeyCode::Char('t') if app.has_description_ja() => {
+            app.note_original = !app.note_original;
+            if let Some(i) = panels.iter().position(|p| *p == NotePanel::Description) {
+                app.note_scroll[i] = 0;
+            }
+        }
+        _ => {
+            let Some(i) = app.focused_note().filter(|&i| i < panels.len()) else {
+                return false;
+            };
+            let half = (app.note_height[i] / 2).max(1);
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            let scroll = &mut app.note_scroll[i];
+            // 末尾を超えた分は描くときに詰める
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Char('d') if ctrl => *scroll = scroll.saturating_add(half),
+                KeyCode::Char('u') if ctrl => *scroll = scroll.saturating_sub(half),
+                KeyCode::Char('G') => *scroll = u16::MAX,
+                _ => return false,
+            }
+        }
     }
     true
 }
@@ -1554,6 +1620,8 @@ fn handle_enter_insert_or_select(app: &mut App) {
         // RankingWriter: SearchWriterResultに遷移
         let name = app.writer_ranking[app.list_index].name.clone();
         app.go_to(Screen::SearchWriterResult { name });
+    } else if matches!(app.screen, Screen::ViewGenre | Screen::ViewGenreResult { .. }) {
+        open_genre_row(app);
     } else if matches!(app.screen, Screen::SearchTrackResult { .. }) && !app.search_results.is_empty() {
         // SearchTrackResult: 選択したCreditのnameでSearchWriterResultに遷移
         if let Some(name) = app.search_results.get(app.list_index).and_then(|c| c.name.clone()) {
@@ -1631,8 +1699,28 @@ fn handle_select(app: &mut App) {
                     app.go_to(Screen::SearchWriterResult { name });
                 }
             }
+            Screen::ViewGenre | Screen::ViewGenreResult { .. } => open_genre_row(app),
             _ => {}
         }
+    }
+}
+
+/// View > Genre ならカーソルのジャンルのページへ、ジャンルのページならカーソルの曲（SearchTrackResult）へ
+fn open_genre_row(app: &mut App) {
+    match &app.screen {
+        Screen::ViewGenre => {
+            if let Some((genre, _, _)) = app.genres.get(app.list_index) {
+                let genre = genre.clone();
+                app.go_to(Screen::ViewGenreResult { genre });
+            }
+        }
+        Screen::ViewGenreResult { .. } => {
+            if let Some(t) = app.genre_songs.get(app.list_index) {
+                let (artist, track) = (t.artist.clone(), t.track.clone());
+                app.go_to(Screen::SearchTrackResult { artist, track });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2201,6 +2289,11 @@ fn handle_open_spotify(app: &mut App) {
     } else if matches!(app.screen, Screen::ViewTrackData) {
         // View画面: カーソル位置のトラックからSpotify URLを取得
         app.tracks.get(app.list_index)
+            .and_then(|t| t.spotify.clone())
+            .filter(|s| !s.is_empty())
+    } else if matches!(app.screen, Screen::ViewGenreResult { .. }) {
+        // ジャンルのページ: カーソル位置の曲
+        app.genre_songs.get(app.list_index)
             .and_then(|t| t.spotify.clone())
             .filter(|s| !s.is_empty())
     } else if matches!(app.screen, Screen::SearchTrackResult { .. } | Screen::MainMenu) {

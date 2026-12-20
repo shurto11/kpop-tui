@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::db::Database;
-use crate::models::{ArtistData, BpmTrackInfo, Config, ScrapedSongInfo, TrackData, CreditData, WriterData};
+use crate::models::{ArtistData, BpmTrackInfo, Config, GenreNote, ScrapedSongInfo, TrackData, TrackNote, CreditData, WriterData};
 use crate::plays::{ListenBrainzUpdate, PlayDb, TrackKey};
 use crate::ranking::{rank_writers, RankBy, WriterCredit, WriterRank, ROLES};
 use crate::sync::{self, PullRequest, Pulled, Store};
@@ -49,6 +49,8 @@ pub enum Screen {
     ViewLog,
     ViewCreditData,
     ViewTrackData,
+    ViewGenre,
+    ViewGenreResult { genre: String },
     ViewArtistData,
     ViewWriterData,
     // Ranking
@@ -58,6 +60,17 @@ pub enum Screen {
     Quiz,
     QuizResult,
     QuizFinal,
+}
+
+/// 文章の枠（ブラウザ版で書いたものを読むだけ。TUI からは書き換えない）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotePanel {
+    /// 曲の説明（日本語訳があれば既定は訳）
+    Description,
+    /// 貼ったままの詳しいクレジット
+    FullCredits,
+    /// ジャンルの説明（Markdown）
+    GenreDescription,
 }
 
 /// メニュー項目
@@ -109,6 +122,26 @@ pub struct App {
     pub track_column: usize,
     /// ViewTrackDataの並び替え: (列, 降順か)。Noneなら既定の並び
     pub track_sort: Option<(usize, bool)>,
+
+    // View > Genre
+    /// (ジャンル, 曲の数, 説明があるか)。曲の多い順
+    pub genres: Vec<(String, i64, bool)>,
+    /// ViewGenreResult: そのジャンルの曲（新しい順）
+    pub genre_songs: Vec<TrackData>,
+    /// ViewGenreResult: ジャンルの説明
+    pub genre_note: Option<GenreNote>,
+
+    // 文章の枠（曲の Description・Full Credits、ジャンルの説明）
+    /// 曲の画面（MainMenu などのメニュー・SearchTrackResult）に出している曲の説明と Full Credits
+    pub song_note: Option<TrackNote>,
+    /// 曲の説明を原文で出すか（日本語訳があるときだけ効く。既定は訳。画面を出ても残す）
+    pub note_original: bool,
+    /// Tabで選んでいる枠。0 は一覧（Credits・メニュー・曲）、i は note_panels()[i - 1]
+    pub note_focus: usize,
+    /// 枠ごとのスクロール位置（note_panels() の並び）。描くときに末尾を超えないよう詰める
+    pub note_scroll: [u16; 2],
+    /// 枠ごとの見えている行数（描くときに入れる。半ページ送りに使う）
+    pub note_height: [u16; 2],
 
     // 検索結果
     pub search_results: Vec<CreditData>,
@@ -550,6 +583,14 @@ impl App {
             track_filter: TrackFilter::All,
             track_column: 0,
             track_sort: None,
+            genres: Vec::new(),
+            genre_songs: Vec::new(),
+            genre_note: None,
+            song_note: None,
+            note_original: false,
+            note_focus: 0,
+            note_scroll: [0; 2],
+            note_height: [0; 2],
             search_results: Vec::new(),
             search_track_data: None,
             search_artist_label: None,
@@ -763,7 +804,7 @@ impl App {
     /// RankingWriterは数え直すと並びが変わってカーソルの下の作家が入れ替わるので、入り直すまでそのまま
     fn refresh_plays_on_screen(&mut self) {
         match self.screen {
-            Screen::ViewTrackData => self.refresh_play_counts(),
+            Screen::ViewTrackData | Screen::ViewGenreResult { .. } => self.refresh_play_counts(),
             Screen::SearchTrackResult { .. } => self.refresh_track_plays(),
             Screen::SearchWriterResult { .. } => self.refresh_writer_result_plays(),
             _ => {}
@@ -1034,6 +1075,7 @@ impl App {
         self.pending_g = false;
         self.pending_j = false;
         self.selecting_suggestion = false;
+        self.reset_note_view();
         if self.screen == Screen::ViewTrackData {
             self.track_filter = TrackFilter::All;
             self.track_column = 0;
@@ -1073,6 +1115,7 @@ impl App {
             self.pending_g = false;
             self.pending_j = false;
             self.selecting_suggestion = false;
+            self.reset_note_view();
             self.update_menu_items();
             self.load_screen_data();
             // load_screen_dataがモードを上書きする場合があるのでNormalに戻す
@@ -1155,6 +1198,10 @@ impl App {
                     screen: Screen::ViewTrackData,
                 },
                 MenuItem {
+                    label: "Genre".to_string(),
+                    screen: Screen::ViewGenre,
+                },
+                MenuItem {
                     label: "ArtistData".to_string(),
                     screen: Screen::ViewArtistData,
                 },
@@ -1186,6 +1233,7 @@ impl App {
                     self.search_results = self.db.search_song(&artist, &track).unwrap_or_default();
                     self.search_track_data = self.db.get_song_add(&artist, &track).unwrap_or(None);
                     self.search_artist_label = self.db.get_artist(&artist).ok().flatten().and_then(|a| a.label);
+                    self.song_note = self.db.get_track_note(&artist, &track).unwrap_or(None);
 
                     // Around-The-Day Drops取得（表示曲のリリース日±1日）
                     if let Some(credit) = self.search_results.first() {
@@ -1255,6 +1303,7 @@ impl App {
                         self.search_results = self.db.search_song(&artist, &track).unwrap_or_default();
                         self.search_track_data = self.db.get_song_add(&artist, &track).unwrap_or(None);
                         self.search_artist_label = self.db.get_artist(&artist).ok().flatten().and_then(|a| a.label);
+                        self.song_note = self.db.get_track_note(&artist, &track).unwrap_or(None);
 
                         // Around-The-Day Drops取得
                         if let Some(credit) = self.search_results.first() {
@@ -1325,6 +1374,19 @@ impl App {
                 // Plays列で並べ替えるので先に数える
                 self.refresh_play_counts();
                 self.load_tracks();
+            }
+            Screen::ViewGenre => {
+                self.genres = self.db.genre_summaries().unwrap_or_default();
+            }
+            Screen::ViewGenreResult { genre } => {
+                let genre = genre.clone();
+                // Plays列に出す
+                self.refresh_play_counts();
+                let mut songs = self.db.genre_songs(&genre).unwrap_or_default();
+                // 新しい順（ブラウザ版と同じ）。日付の無い曲は末尾、同じ日付は View > TrackData の並びのまま
+                songs.sort_by(|a, b| b.date.cmp(&a.date));
+                self.genre_songs = songs;
+                self.genre_note = self.db.get_genre_note(&genre).unwrap_or(None);
             }
             Screen::ViewArtistData => {
                 self.artists = self.db.get_artists_sorted().unwrap_or_default();
@@ -1466,6 +1528,7 @@ impl App {
                 self.search_results = self.db.search_song(artist, track).unwrap_or_default();
                 self.search_track_data = self.db.get_song_add(artist, track).unwrap_or(None);
                 self.search_artist_label = self.db.get_artist(artist).ok().flatten().and_then(|a| a.label);
+                self.song_note = self.db.get_track_note(artist, track).unwrap_or(None);
                 self.writer_data_names = self.db.get_writer_data_names().unwrap_or_default();
 
                 // Around-The-Day Drops取得
@@ -1534,6 +1597,8 @@ impl App {
         match &self.screen {
             Screen::ViewLog | Screen::ViewCreditData => self.credits.len(),
             Screen::ViewTrackData => self.tracks.len(),
+            Screen::ViewGenre => self.genres.len(),
+            Screen::ViewGenreResult { .. } => self.genre_songs.len(),
             Screen::ViewArtistData => self.artists.len(),
             Screen::ViewWriterData => self.writers.len(),
             Screen::RankingWriter => self.writer_ranking.len(),
@@ -1545,6 +1610,48 @@ impl App {
             Screen::Quiz => self.suggestions.len(),
             _ => self.menu_items.len(),
         }
+    }
+
+    /// 今の画面にある文章の枠（中身のあるものだけ。Tabで選ぶ順）
+    pub fn note_panels(&self) -> Vec<NotePanel> {
+        match &self.screen {
+            Screen::MainMenu
+            | Screen::InputMenu
+            | Screen::SearchMenu
+            | Screen::ViewMenu
+            | Screen::RankingMenu
+            | Screen::SearchTrackResult { .. } => {
+                let Some(note) = &self.song_note else {
+                    return Vec::new();
+                };
+                let mut panels = Vec::new();
+                if note.description.is_some() {
+                    panels.push(NotePanel::Description);
+                }
+                if note.credits_text.is_some() {
+                    panels.push(NotePanel::FullCredits);
+                }
+                panels
+            }
+            Screen::ViewGenreResult { .. } if self.genre_note.is_some() => vec![NotePanel::GenreDescription],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Tabで選んでいる文章の枠の、note_panels() の中の位置。一覧を選んでいれば None
+    pub fn focused_note(&self) -> Option<usize> {
+        self.note_focus.checked_sub(1)
+    }
+
+    /// 曲の説明に日本語訳があるか（t で原文と切り替えられるか）
+    pub fn has_description_ja(&self) -> bool {
+        self.song_note.as_ref().is_some_and(|n| n.description.is_some() && n.description_ja.is_some())
+    }
+
+    /// 文章の枠のフォーカスとスクロールを戻す（画面を移るとき）
+    fn reset_note_view(&mut self) {
+        self.note_focus = 0;
+        self.note_scroll = [0; 2];
     }
 
     /// メッセージを表示
