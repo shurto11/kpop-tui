@@ -654,7 +654,7 @@ function genreNameError(name) {
  */
 function genreEditor(d, refresh, close) {
   let genres = [...((d.track_data && d.track_data.genres) || [])];
-  let known = []; // [{ genre, songs, has_note }]（曲の多い順）
+  let known = []; // [{ genre, songs, has_note, era, region, kind }]（曲の多い順）
   const chips = el('div', { class: 'genre-chips' });
   const input = el('input', {
     type: 'text',
@@ -960,17 +960,122 @@ function renderGenre(d) {
       el('span', { class: 'label', text: 'Genre' }),
       el('span', { class: 'genre-title', text: `#${d.genre}` })
     ),
+    genreInfoPanels(d, refresh),
     genreNotePanel(d, refresh),
     songsView
   );
 }
 
+/* ========== ジャンルの時期・地域・種類（ジャンルのページの Description の上の3つの枠で書く） ========== */
+
+/** 枠と View > Genre の列の並び（見出しは英語） */
+const GENRE_INFO_FIELDS = [
+  { key: 'era', label: 'Era' },
+  { key: 'region', label: 'Region' },
+  { key: 'kind', label: 'Type' },
+];
+
+/**
+ * 時期・地域・種類の3つの枠（Description の上。広い画面では横に並ぶ）。
+ * どの枠の ✎ 編集を押しても3つとも入力欄に替わり、枠の下の「保存」でまとめて保存する（空にした欄は消える）
+ */
+function genreInfoPanels(d, refresh) {
+  const note = d.note;
+  const hasInfo = GENRE_INFO_FIELDS.some(({ key }) => note && note[key]);
+  // 書けるのは説明と同じく、曲か説明などのあるジャンルだけ
+  const canEdit = d.editable && (d.songs.length > 0 || !!note);
+  if (!hasInfo && !canEdit) return null;
+
+  const fields = GENRE_INFO_FIELDS.map(({ key, label }) => {
+    const value = (note && note[key]) || '';
+    const view = el('div', { class: `panel-body${value ? '' : ' faint'}`, text: value || '—' });
+    const slot = el('div', null, view);
+    const editBtn = canEdit ? editButton() : null;
+    return { key, label, value, view, slot, editBtn, node: panel(label, null, slot, 'genre-info-panel', editBtn) };
+  });
+  // token の入力欄と、保存・やめる（3つの枠の下。編集していないときは空）
+  const actions = el('div', { class: 'genre-info-actions' });
+
+  const close = () => {
+    for (const f of fields) {
+      f.slot.replaceChildren(f.view);
+      if (f.editBtn) f.editBtn.hidden = false;
+    }
+    actions.replaceChildren();
+  };
+
+  const startEditing = (focusKey) => {
+    const inputs = fields.map((f) => {
+      // 候補はほかのジャンルに書いた値（表記をそろえるため）
+      const list = el('datalist', { id: `genre-${f.key}-list` });
+      const input = el('input', {
+        type: 'text',
+        list: list.id,
+        maxlength: '60',
+        autocomplete: 'off',
+        enterkeyhint: 'done',
+        'aria-label': f.label,
+      });
+      input.value = f.value;
+      f.slot.replaceChildren(el('div', { class: 'panel-body editor' }, input, list));
+      return { key: f.key, input, list };
+    });
+    api('/api/genres').then((rows) => {
+      for (const { key, list } of inputs) {
+        const values = [...new Set(rows.map((g) => g[key]).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+        list.replaceChildren(...values.map((v) => el('option', { value: v })));
+      }
+    }).catch(() => {});
+
+    const msg = el('div', { class: 'edit-msg' });
+    const save = el('button', { type: 'button', class: 'btn primary', text: '保存' });
+    const submit = async () => {
+      save.disabled = true;
+      msg.classList.remove('error');
+      msg.textContent = '保存中…';
+      try {
+        const body = { genre: d.genre };
+        for (const { key, input } of inputs) body[key] = input.value;
+        await editApi('PUT', '/api/edit/genre-note', body);
+        await refresh();
+      } catch (e) {
+        showEditError(msg, e);
+        save.disabled = false;
+      }
+    };
+    save.addEventListener('click', submit);
+    for (const { input } of inputs) {
+      input.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return; // 変換中の Enter は確定だけ
+        if (e.key === 'Enter') { e.preventDefault(); submit(); }
+        if (e.key === 'Escape') close();
+      });
+    }
+    actions.replaceChildren(
+      el('div', { class: 'edit-actions' }, save, el('button', { type: 'button', class: 'btn', text: 'やめる', onclick: close })),
+      msg
+    );
+    (inputs.find((i) => i.key === focusKey) || inputs[0]).input.focus();
+  };
+
+  for (const f of fields) {
+    if (!f.editBtn) continue;
+    f.editBtn.addEventListener('click', () => {
+      for (const g of fields) g.editBtn.hidden = true;
+      withEditToken(actions, () => startEditing(f.key), close);
+    });
+  }
+  return el('div', { class: 'genre-info' }, el('div', { class: 'genre-info-grid' }, fields.map((f) => f.node)), actions);
+}
+
 /** ジャンルの説明（Markdown。サーバーで HTML にしたものを出す） */
 function genreNotePanel(d, refresh) {
   const note = d.note;
+  // note は時期・地域・種類だけのこともある（説明は無い）
+  const hasText = !!(note && note.description);
   const canEdit = d.editable && (d.songs.length > 0 || !!note);
-  if (!note && !canEdit) return null;
-  const view = note ? markdownBody(note.html) : el('div', { class: 'empty', text: '説明はまだありません' });
+  if (!hasText && !canEdit) return null;
+  const view = hasText ? markdownBody(note.html) : el('div', { class: 'empty', text: '説明はまだありません' });
   const slot = el('div', null, view);
   const editBtn = canEdit ? editButton() : null;
   if (editBtn) {
@@ -1426,20 +1531,34 @@ async function screenView(kind, filter) {
 
   if (kind === 'genres') {
     const rows = await api('/api/genres');
+    // 時期・地域・種類は見るだけ（書くのはジャンルのページ）。並べ替え・絞り込みに使える
+    const infoCols = GENRE_INFO_FIELDS.map(({ label }) => ({ label }));
     setContent(
       viewTabs('genres'),
       filterableTable({
         title: 'Genre',
-        cols: [{ label: 'Genre' }, { label: 'Songs', cls: 'num nowrap' }, { label: 'Note', cls: 'nowrap' }],
+        cols: [
+          // 狭い画面でジャンル名が #Electro / nic のように切れないよう、最小幅を付ける（app.css の .genre-col）
+          { label: 'Genre', cls: 'genre-col' },
+          ...infoCols,
+          { label: 'Songs', cls: 'num nowrap' },
+          { label: 'Note', cls: 'nowrap col-mid' },
+        ],
         rows,
         cellsOf: (g) => [
           { nodes: genreLinks([g.genre]), cls: 'genre' },
+          ...GENRE_INFO_FIELDS.map(({ key }) => g[key] || ''),
           String(g.songs),
           g.has_note ? '✓' : '',
         ],
-        textOf: (g) => g.genre,
+        textOf: (g) => [g.genre, ...GENRE_INFO_FIELDS.map(({ key }) => g[key] || '')].join(' '),
         sort: {
-          keys: [(g) => sortText(g.genre), (g) => sortNum(g.songs), (g) => (g.has_note ? sortNum(0) : null)],
+          keys: [
+            (g) => sortText(g.genre),
+            ...GENRE_INFO_FIELDS.map(({ key }) => (g) => sortText(g[key])),
+            (g) => sortNum(g.songs),
+            (g) => (g.has_note ? sortNum(0) : null),
+          ],
           state: genreSort,
           onChange: (state) => { genreSort = state; },
         },

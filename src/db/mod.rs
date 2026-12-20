@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::models::{ArtistData, GenreNote, TrackData, TrackNote, CreditData, WriterData, parse_genres, genres_to_string};
+use crate::models::{ArtistData, GenreNote, GenreSummary, TrackData, TrackNote, CreditData, WriterData, parse_genres, genres_to_string};
 use crate::ranking::WriterCredit;
 
 pub struct Database {
@@ -138,10 +138,14 @@ impl Database {
                 PRIMARY KEY (artist, track)
             );
 
-            -- ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）。genre は track_data.genres に書いたままの名前
+            -- ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）と時期・地域・種類（View > Genre で書く）。
+            -- genre は track_data.genres に書いたままの名前。どれも無くなったら行ごと消す
             CREATE TABLE IF NOT EXISTS genre_note (
                 genre TEXT PRIMARY KEY,
-                description TEXT NOT NULL,
+                description TEXT,
+                era TEXT,
+                region TEXT,
+                kind TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -172,6 +176,28 @@ impl Database {
         // マイグレーション: track_note に description_ja カラム追加
         if !self.has_column("track_note", "description_ja")? {
             self.conn.execute("ALTER TABLE track_note ADD COLUMN description_ja TEXT", [])?;
+        }
+
+        // マイグレーション: genre_note に時期・地域・種類を足し、説明を NULL 可にする
+        // （説明は無くて時期だけ、という行を置くため。NOT NULL は ALTER で外せないので作り直す。
+        // トリガーも消えるが、下の init_sync_rev が作り直す）
+        if !self.has_column("genre_note", "era")? {
+            self.conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE genre_note_new (
+                     genre TEXT PRIMARY KEY,
+                     description TEXT,
+                     era TEXT,
+                     region TEXT,
+                     kind TEXT,
+                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                 );
+                 INSERT INTO genre_note_new (genre, description, updated_at)
+                     SELECT genre, description, updated_at FROM genre_note;
+                 DROP TABLE genre_note;
+                 ALTER TABLE genre_note_new RENAME TO genre_note;
+                 COMMIT;",
+            )?;
         }
 
         // マイグレーション: ブラウザ版で貼ったクレジットを読み取って置き換える機能をやめたので、
@@ -1298,22 +1324,30 @@ impl Database {
         Ok(counts.into_iter().collect())
     }
 
-    /// View > Genre の一覧（ジャンル, 曲の数, 説明があるか）。曲の多い順（同じなら名前順）
-    pub fn genre_summaries(&self) -> Result<Vec<(String, i64, bool)>> {
-        let noted: std::collections::HashSet<String> = self.genre_note_names()?.into_iter().collect();
-        let mut rows: Vec<(String, i64, bool)> = self
+    /// View > Genre の一覧（曲の数、説明があるか、時期・地域・種類）。曲の多い順（同じなら名前順）
+    pub fn genre_summaries(&self) -> Result<Vec<GenreSummary>> {
+        let mut notes: HashMap<String, GenreNote> =
+            self.genre_notes()?.into_iter().map(|n| (n.genre.clone(), n)).collect();
+        let mut rows: Vec<GenreSummary> = self
             .genre_counts()?
             .into_iter()
             .map(|(genre, songs)| {
-                let has_note = noted.contains(&genre);
-                (genre, songs, has_note)
+                let note = notes.remove(&genre);
+                GenreSummary {
+                    has_note: note.as_ref().is_some_and(|n| n.description.is_some()),
+                    era: note.as_ref().and_then(|n| n.era.clone()),
+                    region: note.as_ref().and_then(|n| n.region.clone()),
+                    kind: note.and_then(|n| n.kind),
+                    genre,
+                    songs,
+                }
             })
             .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        rows.sort_by(|a, b| b.songs.cmp(&a.songs).then_with(|| a.genre.to_lowercase().cmp(&b.genre.to_lowercase())));
         Ok(rows)
     }
 
-    /// 説明のあるジャンル
+    /// 説明か時期・地域・種類のあるジャンル（genre_note の行のあるもの）
     pub fn genre_note_names(&self) -> Result<Vec<String>> {
         if !self.has_table("genre_note")? {
             return Ok(Vec::new());
@@ -1323,38 +1357,89 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// ジャンルの説明。genre_note の無い古い DB（読み取り専用で開いた写し）でも None
+    /// ジャンルの説明と時期・地域・種類。genre_note の無い古い DB（読み取り専用で開いた写し）でも None
     pub fn get_genre_note(&self, genre: &str) -> Result<Option<GenreNote>> {
+        Ok(self.query_genre_notes("WHERE genre = ?1", [genre])?.pop())
+    }
+
+    /// genre_note の全行（名前順）
+    fn genre_notes(&self) -> Result<Vec<GenreNote>> {
+        self.query_genre_notes("ORDER BY genre", [])
+    }
+
+    fn query_genre_notes<P: rusqlite::Params>(&self, filter: &str, params: P) -> Result<Vec<GenreNote>> {
         if !self.has_table("genre_note")? {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let result = self.conn.query_row(
-            "SELECT genre, description, updated_at FROM genre_note WHERE genre = ?1",
-            [genre],
-            |row| Ok(GenreNote { genre: row.get(0)?, description: row.get(1)?, updated_at: row.get(2)? }),
-        );
-        match result {
-            Ok(note) => Ok(Some(note)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        // 時期・地域・種類の無い DB（読み取り専用で開いた古い写し）では無いものとして読む
+        let has_info = self.has_column("genre_note", "era")?;
+        let info = if has_info { "era, region, kind" } else { "NULL, NULL, NULL" };
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT genre, description, {info}, updated_at FROM genre_note {filter}"))?;
+        let rows = stmt.query_map(params, |row| {
+            Ok(GenreNote {
+                genre: row.get(0)?,
+                description: row.get(1)?,
+                era: row.get(2)?,
+                region: row.get(3)?,
+                kind: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// ジャンルの説明を書き換える。None なら消す
     pub fn set_genre_description(&self, genre: &str, description: Option<&str>) -> Result<()> {
-        match description {
-            Some(description) => {
-                self.conn.execute(
-                    "INSERT INTO genre_note (genre, description, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
-                     ON CONFLICT(genre) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at
-                     WHERE genre_note.description IS NOT excluded.description",
-                    params![genre, description],
-                )?;
-            }
-            None => {
-                self.conn.execute("DELETE FROM genre_note WHERE genre = ?1", [genre])?;
-            }
+        self.set_genre_columns(genre, &[("description", description)])
+    }
+
+    /// ジャンルの時期・地域・種類を書き換える。None の欄は消す
+    pub fn set_genre_info(&self, genre: &str, era: Option<&str>, region: Option<&str>, kind: Option<&str>) -> Result<()> {
+        self.set_genre_columns(genre, &[("era", era), ("region", region), ("kind", kind)])
+    }
+
+    /// genre_note の列を書き換える。どれも変わらなければ書き込まない（通し番号を進めない）。
+    /// 説明も時期・地域・種類も無くなったら行ごと消す
+    fn set_genre_columns(&self, genre: &str, values: &[(&str, Option<&str>)]) -> Result<()> {
+        debug_assert!(values.iter().all(|(c, _)| matches!(*c, "description" | "era" | "region" | "kind")));
+        let columns: Vec<&str> = values.iter().map(|(c, _)| *c).collect();
+        let tx = self.conn.unchecked_transaction()?;
+        if values.iter().any(|(_, v)| v.is_some()) {
+            let placeholders: Vec<String> = (2..values.len() + 2).map(|i| format!("?{i}")).collect();
+            let sets: Vec<String> = columns.iter().map(|c| format!("{c} = excluded.{c}")).collect();
+            let changed: Vec<String> = columns.iter().map(|c| format!("genre_note.{c} IS NOT excluded.{c}")).collect();
+            let sql = format!(
+                "INSERT INTO genre_note (genre, {cols}, updated_at) VALUES (?1, {placeholders}, CURRENT_TIMESTAMP)
+                 ON CONFLICT(genre) DO UPDATE SET {sets}, updated_at = excluded.updated_at
+                 WHERE {changed}",
+                cols = columns.join(", "),
+                placeholders = placeholders.join(", "),
+                sets = sets.join(", "),
+                changed = changed.join(" OR "),
+            );
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![&genre];
+            args.extend(values.iter().map(|(_, v)| v as &dyn rusqlite::ToSql));
+            self.conn.execute(&sql, args.as_slice())?;
+        } else {
+            let sets: Vec<String> = columns.iter().map(|c| format!("{c} = NULL")).collect();
+            let present: Vec<String> = columns.iter().map(|c| format!("{c} IS NOT NULL")).collect();
+            self.conn.execute(
+                &format!(
+                    "UPDATE genre_note SET {}, updated_at = CURRENT_TIMESTAMP WHERE genre = ?1 AND ({})",
+                    sets.join(", "),
+                    present.join(" OR ")
+                ),
+                [genre],
+            )?;
         }
+        self.conn.execute(
+            "DELETE FROM genre_note WHERE genre = ?1
+               AND description IS NULL AND era IS NULL AND region IS NULL AND kind IS NULL",
+            [genre],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2730,14 +2815,23 @@ mod genre_tests {
             [("Ballad".to_string(), 0), ("HIPHOP".to_string(), 1), ("Pop".to_string(), 2)],
             "説明だけのジャンルも 0 曲で入る"
         );
+        db.set_genre_info("HIPHOP", Some("1970年代"), Some("米国"), None).unwrap();
+        let summary = |genre: &str, songs, has_note, era: Option<&str>, region: Option<&str>| GenreSummary {
+            genre: genre.to_string(),
+            songs,
+            has_note,
+            era: era.map(String::from),
+            region: region.map(String::from),
+            kind: None,
+        };
         assert_eq!(
             db.genre_summaries().unwrap(),
             [
-                ("Pop".to_string(), 2, false),
-                ("HIPHOP".to_string(), 1, false),
-                ("Ballad".to_string(), 0, true),
+                summary("Pop", 2, false, None, None),
+                summary("HIPHOP", 1, false, Some("1970年代"), Some("米国")),
+                summary("Ballad", 0, true, None, None),
             ],
-            "View > Genre は曲の多い順で、説明があるかも付く"
+            "View > Genre は曲の多い順で、説明があるか（時期などだけなら false）と時期・地域・種類も付く"
         );
     }
 
@@ -2749,7 +2843,7 @@ mod genre_tests {
         let rev = db.rev().unwrap();
         db.set_genre_description("Pop", Some("# Pop\n明るい")).unwrap();
         assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
-        assert_eq!(db.get_genre_note("Pop").unwrap().unwrap().description, "# Pop\n明るい");
+        assert_eq!(db.get_genre_note("Pop").unwrap().unwrap().description.as_deref(), Some("# Pop\n明るい"));
         assert_eq!(db.genre_note_names().unwrap(), ["Pop"]);
 
         let rev = db.rev().unwrap();
@@ -2758,6 +2852,74 @@ mod genre_tests {
 
         db.set_genre_description("Pop", None).unwrap();
         assert!(db.get_genre_note("Pop").unwrap().is_none());
+    }
+
+    #[test]
+    fn genre_info_lives_beside_the_description() {
+        let db = db_with_songs();
+        db.set_genre_description("Pop", Some("明るい")).unwrap();
+
+        let rev = db.rev().unwrap();
+        db.set_genre_info("Pop", Some("1950年代〜"), Some("米国・英国"), Some("ポピュラー音楽")).unwrap();
+        assert!(db.rev().unwrap() > rev, "TUI の写しに届くよう通し番号が進む");
+        let note = db.get_genre_note("Pop").unwrap().unwrap();
+        assert_eq!(note.description.as_deref(), Some("明るい"), "説明には触らない");
+        assert_eq!(
+            (note.era.as_deref(), note.region.as_deref(), note.kind.as_deref()),
+            (Some("1950年代〜"), Some("米国・英国"), Some("ポピュラー音楽"))
+        );
+
+        let rev = db.rev().unwrap();
+        db.set_genre_info("Pop", Some("1950年代〜"), Some("米国・英国"), Some("ポピュラー音楽")).unwrap();
+        assert_eq!(db.rev().unwrap(), rev, "同じ値で保存し直しただけなら書き込まない");
+
+        // 説明を消しても時期などが残っていれば行は残る
+        db.set_genre_description("Pop", None).unwrap();
+        let note = db.get_genre_note("Pop").unwrap().unwrap();
+        assert_eq!((note.description, note.era.as_deref()), (None, Some("1950年代〜")));
+        assert_eq!(db.genre_note_names().unwrap(), ["Pop"]);
+
+        db.set_genre_info("Pop", None, Some("米国"), None).unwrap();
+        let note = db.get_genre_note("Pop").unwrap().unwrap();
+        assert_eq!((note.era, note.region.as_deref(), note.kind), (None, Some("米国"), None), "None の欄は消える");
+
+        // 全部消えたら行ごと消える。もともと無い行に全部空を書いても行は作らない
+        db.set_genre_info("Pop", None, None, None).unwrap();
+        assert!(db.get_genre_note("Pop").unwrap().is_none());
+        let rev = db.rev().unwrap();
+        db.set_genre_info("HIPHOP", None, None, None).unwrap();
+        assert_eq!(db.rev().unwrap(), rev);
+        assert!(db.get_genre_note("HIPHOP").unwrap().is_none());
+    }
+
+    #[test]
+    fn genre_note_with_required_description_is_migrated() {
+        // 時期・地域・種類を足す前の genre_note（説明が NOT NULL）
+        let path = std::env::temp_dir().join(format!("kpop-genre-note-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Database::open(&path).unwrap();
+            db.conn
+                .execute_batch(
+                    "DROP TABLE genre_note;
+                     CREATE TABLE genre_note (genre TEXT PRIMARY KEY, description TEXT NOT NULL,
+                         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+                     INSERT INTO genre_note (genre, description, updated_at) VALUES ('Pop', '明るい', '2026-12-19 08:59:32');",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let note = db.get_genre_note("Pop").unwrap().unwrap();
+        assert_eq!(note.description.as_deref(), Some("明るい"));
+        assert_eq!(note.updated_at.as_deref(), Some("2026-12-19 08:59:32"), "書いた日時はそのまま");
+
+        // 説明の無い行を置けて、作り直した表でも通し番号が進む
+        let rev = db.rev().unwrap();
+        db.set_genre_info("Rock", Some("1950年代"), None, None).unwrap();
+        assert!(db.rev().unwrap() > rev);
+        assert_eq!(db.get_genre_note("Rock").unwrap().unwrap().description, None);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

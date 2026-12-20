@@ -513,6 +513,21 @@ td.known, td.known .link-row { font-weight: 700; }
 }
 .editor input[type=text]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(14, 116, 144, 0.12); }
 .genre-chips, .genre-candidates { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* ジャンルのページの時期・地域・種類の3つの枠（広ければ横に3つ、狭ければ縦に並ぶ。上下の間隔は .panel の margin-bottom） */
+.genre-info-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 16px; }
+@media (max-width: 640px) {
+  .genre-info-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.genre-info-panel .panel-body { font-size: 13px; overflow-wrap: anywhere; }
+.genre-info-panel .editor { padding: 10px 14px; border-bottom: 0; }
+/* 3つの枠の下の token の入力欄と保存・やめる */
+.genre-info-actions { display: flex; flex-direction: column; gap: 6px; margin: -4px 0 16px; }
+.genre-info-actions:empty { display: none; }
+.genre-info-actions > .editor { padding: 0; border-bottom: 0; }
+.genre-info-actions .edit-msg:empty { display: none; }
+/* View > Genre のジャンル名の列。時期などの列に押されて細くならないように（長い名前だけ折れる） */
+.genre-col { min-width: 8.5em; }
 .genre-chip {
   display: inline-flex;
   align-items: center;

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use kpop_tui::db::Database;
 use kpop_tui::markdown;
-use kpop_tui::models::{check_genre_name, ArtistData, Config, CreditData, GenreNote, TrackData, TrackNote, WriterData};
+use kpop_tui::models::{check_genre_name, clean_genre_info, ArtistData, Config, CreditData, GenreNote, GenreSummary, TrackData, TrackNote, WriterData};
 use kpop_tui::plays::{PlayDb, TrackKey};
 use kpop_tui::ranking::{rank_writers, RankBy, WriterRank, ROLES};
 use kpop_tui::scraper::GeniusApi;
@@ -507,27 +507,27 @@ async fn api_view_writers(State(st): State<Shared>) -> ApiResult<Vec<WriterData>
 
 // ========== ジャンル ==========
 
-/// View > Genre の1行
-#[derive(Serialize)]
-struct GenreSummary {
-    genre: String,
-    /// そのジャンルの曲の数
-    songs: i64,
-    /// 説明を書いてあるか
-    has_note: bool,
-}
-
-/// ジャンルの説明。html は description（Markdown）を HTML にしたもの（危ないものは落としてある）
+/// ジャンルの説明と時期・地域・種類。html は description（Markdown）を HTML にしたもの（危ないものは落としてある）
 #[derive(Serialize)]
 struct GenreNoteView {
-    description: String,
-    html: String,
+    description: Option<String>,
+    html: Option<String>,
+    era: Option<String>,
+    region: Option<String>,
+    kind: Option<String>,
     updated_at: Option<String>,
 }
 
 impl From<GenreNote> for GenreNoteView {
     fn from(note: GenreNote) -> Self {
-        Self { html: markdown::to_html(&note.description), description: note.description, updated_at: note.updated_at }
+        Self {
+            html: note.description.as_deref().map(markdown::to_html),
+            description: note.description,
+            era: note.era,
+            region: note.region,
+            kind: note.kind,
+            updated_at: note.updated_at,
+        }
     }
 }
 
@@ -543,13 +543,7 @@ struct GenreDetail {
 
 /// ジャンルの一覧。曲の多い順（同じなら名前順）
 async fn api_genres(State(st): State<Shared>) -> ApiResult<Vec<GenreSummary>> {
-    let db = st.db.lock().unwrap();
-    let rows = db
-        .genre_summaries()?
-        .into_iter()
-        .map(|(genre, songs, has_note)| GenreSummary { genre, songs, has_note })
-        .collect();
-    Ok(Json(rows))
+    Ok(Json(st.db.lock().unwrap().genre_summaries()?))
 }
 
 /// ジャンルのページ（説明と曲）。曲も説明も無いジャンルでも空で返す
@@ -1345,12 +1339,20 @@ async fn api_edit_track_genres(
 #[derive(Deserialize)]
 struct EditGenreNoteRequest {
     genre: String,
-    /// Markdown。空なら消す
+    /// Markdown。送ったときだけ書き換える（空なら消す）
     #[serde(default)]
-    description: String,
+    description: Option<String>,
+    /// 時期・地域・種類（View > Genre）。3つとも送ったときだけ書き換える（空の欄は消す）
+    #[serde(default)]
+    era: Option<String>,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
-/// ジャンルの説明を書き換える。曲か説明のあるジャンルだけ（無ければ 404）。返すのは書き換えたあとの説明（消えたら null）
+/// ジャンルの説明か時期・地域・種類を書き換える。曲か説明などのあるジャンルだけ（無ければ 404）。
+/// 返すのは書き換えたあとの説明など（消えたら null）
 async fn api_edit_genre_note(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -1359,17 +1361,38 @@ async fn api_edit_genre_note(
     if let Err(denied) = authorize_edit(&st, &headers) {
         return denied;
     }
-    if req.description.chars().count() > MAX_NOTE_CHARS {
+    let info_sent = [&req.era, &req.region, &req.kind].iter().filter(|v| v.is_some()).count();
+    if info_sent != 0 && info_sent != 3 {
+        return error_response(StatusCode::BAD_REQUEST, "send era, region and type together");
+    }
+    if req.description.is_none() && info_sent == 0 {
+        return error_response(StatusCode::BAD_REQUEST, "nothing to change");
+    }
+    if req.description.as_ref().is_some_and(|d| d.chars().count() > MAX_NOTE_CHARS) {
         return error_response(StatusCode::BAD_REQUEST, "description is too long");
     }
     // Markdown は頭の字下げにも意味があるので、落とすのは末尾の空白だけ
-    let description = Some(req.description.trim_end()).filter(|d| !d.trim().is_empty());
+    let description = req.description.as_deref().map(|d| Some(d.trim_end()).filter(|d| !d.trim().is_empty()));
+    let info = if info_sent == 3 {
+        let clean = |v: &Option<String>| clean_genre_info(v.as_deref().unwrap_or(""));
+        match (clean(&req.era), clean(&req.region), clean(&req.kind)) {
+            (Ok(era), Ok(region), Ok(kind)) => Some((era, region, kind)),
+            (Err(msg), _, _) | (_, Err(msg), _) | (_, _, Err(msg)) => return error_response(StatusCode::BAD_REQUEST, msg),
+        }
+    } else {
+        None
+    };
     let db = st.db.lock().unwrap();
     let result = (|| {
         if !db.genre_counts()?.iter().any(|(g, _)| *g == req.genre) {
             return Ok(None);
         }
-        db.set_genre_description(&req.genre, description)?;
+        if let Some(description) = description {
+            db.set_genre_description(&req.genre, description)?;
+        }
+        if let Some((era, region, kind)) = &info {
+            db.set_genre_info(&req.genre, era.as_deref(), region.as_deref(), kind.as_deref())?;
+        }
         Ok(Some(db.get_genre_note(&req.genre)?.map(GenreNoteView::from)))
     })();
     match result {

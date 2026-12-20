@@ -4,7 +4,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::db::Database;
-use crate::models::{ArtistData, BpmTrackInfo, Config, GenreNote, ScrapedSongInfo, TrackData, TrackNote, CreditData, WriterData};
+use crate::models::{ArtistData, BpmTrackInfo, Config, GenreNote, GenreSummary, ScrapedSongInfo, TrackData, TrackNote, CreditData, WriterData};
 use crate::plays::{ListenBrainzUpdate, PlayDb, TrackKey};
 use crate::ranking::{rank_writers, RankBy, WriterCredit, WriterRank, ROLES};
 use crate::sync::{self, PullRequest, Pulled, Store};
@@ -124,8 +124,8 @@ pub struct App {
     pub track_sort: Option<(usize, bool)>,
 
     // View > Genre
-    /// (ジャンル, 曲の数, 説明があるか)。曲の多い順
-    pub genres: Vec<(String, i64, bool)>,
+    /// ジャンルの一覧。曲の多い順
+    pub genres: Vec<GenreSummary>,
     /// ViewGenreResult: そのジャンルの曲（新しい順）
     pub genre_songs: Vec<TrackData>,
     /// ViewGenreResult: ジャンルの説明
@@ -1633,7 +1633,9 @@ impl App {
                 }
                 panels
             }
-            Screen::ViewGenreResult { .. } if self.genre_note.is_some() => vec![NotePanel::GenreDescription],
+            Screen::ViewGenreResult { .. } if self.genre_note.as_ref().is_some_and(|n| n.description.is_some()) => {
+                vec![NotePanel::GenreDescription]
+            }
             _ => Vec::new(),
         }
     }

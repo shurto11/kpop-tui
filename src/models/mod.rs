@@ -49,13 +49,45 @@ pub struct TrackNote {
     pub updated_at: Option<String>,
 }
 
-/// ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）。ジャンルごとに1行
+/// ジャンルの説明（ブラウザ版のジャンルのページで書く Markdown）と、時期・地域・種類（View > Genre で書く）。
+/// ジャンルごとに1行。どれか1つでもあれば行がある
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenreNote {
     /// track_data.genres に書いたままの名前（大文字・小文字も区別する）
     pub genre: String,
-    pub description: String,
+    pub description: Option<String>,
+    /// 時期（1980年代後半 など。書いたまま）
+    pub era: Option<String>,
+    /// 地域（米国・ボルチモア など）
+    pub region: Option<String>,
+    /// 種類（Bass Music など）
+    pub kind: Option<String>,
     pub updated_at: Option<String>,
+}
+
+/// View > Genre の1行
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenreSummary {
+    pub genre: String,
+    /// そのジャンルの曲の数
+    pub songs: i64,
+    /// 説明を書いてあるか
+    pub has_note: bool,
+    pub era: Option<String>,
+    pub region: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// ジャンルの時期・地域・種類の文字数の上限
+pub const MAX_GENRE_INFO_CHARS: usize = 60;
+
+/// ジャンルの時期・地域・種類を整える（空白・改行は1つの空白にまとめる）。空なら None、長すぎればエラー
+pub fn clean_genre_info(value: &str) -> Result<Option<String>, &'static str> {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.chars().count() > MAX_GENRE_INFO_CHARS {
+        return Err("era, region and type must be 60 characters or fewer");
+    }
+    Ok(Some(value).filter(|v| !v.is_empty()))
 }
 
 /// トラックデータ（曲ごとに1行）

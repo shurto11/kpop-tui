@@ -2457,7 +2457,7 @@ fn note_content(app: &App, panel: NotePanel) -> (Line<'static>, Text<'static>) {
             (Line::from("Full Credits"), plain_text(note.and_then(|n| n.credits_text.as_deref()).unwrap_or("")))
         }
         NotePanel::GenreDescription => {
-            let md = app.genre_note.as_ref().map(|n| n.description.as_str()).unwrap_or("");
+            let md = app.genre_note.as_ref().and_then(|n| n.description.as_deref()).unwrap_or("");
             (Line::from("Description"), crate::tui::markdown::to_text(md))
         }
     };
@@ -2508,19 +2508,19 @@ fn draw_genre_table(frame: &mut Frame, app: &App, area: Rect) {
     let rows: Vec<Row> = app.genres[app.list_offset..end]
         .iter()
         .enumerate()
-        .map(|(i, (genre, songs, has_note))| {
+        .map(|(i, g)| {
             let style = row_style(app, app.list_offset + i);
             Row::new(vec![
-                format!("#{genre}"),
-                songs.to_string(),
-                if *has_note { "✓".to_string() } else { String::new() },
+                format!("#{}", g.genre),
+                g.songs.to_string(),
+                if g.has_note { "✓".to_string() } else { String::new() },
             ])
             .style(style)
         })
         .collect();
 
     // ジャンル名は短いので、いちばん長い名前に合わせる（広げると Songs・Note が名前から離れて読みにくい）
-    let name_width = app.genres.iter().map(|(g, _, _)| display_width_up_to(g, usize::MAX) + 3).max().unwrap_or(0).max(8);
+    let name_width = app.genres.iter().map(|g| display_width_up_to(&g.genre, usize::MAX) + 3).max().unwrap_or(0).max(8);
     let table = Table::new(rows, [Constraint::Length(name_width), Constraint::Length(7), Constraint::Length(4)])
         .header(header)
         .block(Block::default().borders(Borders::ALL).title(format!("Genre ({})", app.genres.len())));
@@ -2529,7 +2529,7 @@ fn draw_genre_table(frame: &mut Frame, app: &App, area: Rect) {
 
 /// ジャンルのページ: 上に説明（あれば）、下にそのジャンルの曲（新しい順）
 fn draw_genre_result(frame: &mut Frame, app: &mut App, area: Rect) {
-    let songs_area = if app.genre_note.is_some() {
+    let songs_area = if app.note_panels().contains(&NotePanel::GenreDescription) {
         // 説明は中身の高さまで、ただし半分まで（残りはスクロール）
         let need = note_line_count(app, NotePanel::GenreDescription, area.width.saturating_sub(2)).saturating_add(2);
         let chunks = Layout::default()

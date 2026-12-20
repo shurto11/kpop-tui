@@ -763,8 +763,8 @@ fn execute_search(app: &mut App) {
             }
         }
         Screen::ViewGenre => {
-            for (i, (genre, _, _)) in app.genres.iter().enumerate() {
-                if genre.to_lowercase().contains(q) {
+            for (i, g) in app.genres.iter().enumerate() {
+                if g.genre.to_lowercase().contains(q) {
                     app.search_match_indices.push(i);
                 }
             }
@@ -1709,8 +1709,8 @@ fn handle_select(app: &mut App) {
 fn open_genre_row(app: &mut App) {
     match &app.screen {
         Screen::ViewGenre => {
-            if let Some((genre, _, _)) = app.genres.get(app.list_index) {
-                let genre = genre.clone();
+            if let Some(g) = app.genres.get(app.list_index) {
+                let genre = g.genre.clone();
                 app.go_to(Screen::ViewGenreResult { genre });
             }
         }
