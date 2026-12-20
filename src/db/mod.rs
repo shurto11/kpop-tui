@@ -1298,6 +1298,21 @@ impl Database {
         Ok(counts.into_iter().collect())
     }
 
+    /// View > Genre の一覧（ジャンル, 曲の数, 説明があるか）。曲の多い順（同じなら名前順）
+    pub fn genre_summaries(&self) -> Result<Vec<(String, i64, bool)>> {
+        let noted: std::collections::HashSet<String> = self.genre_note_names()?.into_iter().collect();
+        let mut rows: Vec<(String, i64, bool)> = self
+            .genre_counts()?
+            .into_iter()
+            .map(|(genre, songs)| {
+                let has_note = noted.contains(&genre);
+                (genre, songs, has_note)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        Ok(rows)
+    }
+
     /// 説明のあるジャンル
     pub fn genre_note_names(&self) -> Result<Vec<String>> {
         if !self.has_table("genre_note")? {
@@ -2714,6 +2729,15 @@ mod genre_tests {
             db.genre_counts().unwrap(),
             [("Ballad".to_string(), 0), ("HIPHOP".to_string(), 1), ("Pop".to_string(), 2)],
             "説明だけのジャンルも 0 曲で入る"
+        );
+        assert_eq!(
+            db.genre_summaries().unwrap(),
+            [
+                ("Pop".to_string(), 2, false),
+                ("HIPHOP".to_string(), 1, false),
+                ("Ballad".to_string(), 0, true),
+            ],
+            "View > Genre は曲の多い順で、説明があるかも付く"
         );
     }
 

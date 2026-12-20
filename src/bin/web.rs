@@ -544,13 +544,11 @@ struct GenreDetail {
 /// ジャンルの一覧。曲の多い順（同じなら名前順）
 async fn api_genres(State(st): State<Shared>) -> ApiResult<Vec<GenreSummary>> {
     let db = st.db.lock().unwrap();
-    let noted: HashSet<String> = db.genre_note_names()?.into_iter().collect();
-    let mut rows: Vec<GenreSummary> = db
-        .genre_counts()?
+    let rows = db
+        .genre_summaries()?
         .into_iter()
-        .map(|(genre, songs)| GenreSummary { has_note: noted.contains(&genre), genre, songs })
+        .map(|(genre, songs, has_note)| GenreSummary { genre, songs, has_note })
         .collect();
-    rows.sort_by(|a, b| b.songs.cmp(&a.songs).then_with(|| a.genre.to_lowercase().cmp(&b.genre.to_lowercase())));
     Ok(Json(rows))
 }
 
